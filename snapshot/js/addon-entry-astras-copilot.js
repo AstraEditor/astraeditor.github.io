@@ -24,6 +24,278 @@ const resources = {
 
 /***/ },
 
+/***/ "./src/addons/addons/astras-copilot/agent/block-preview.js"
+/*!*****************************************************************!*\
+  !*** ./src/addons/addons/astras-copilot/agent/block-preview.js ***!
+  \*****************************************************************/
+(__unused_webpack_module, __webpack_exports__, __webpack_require__) {
+
+"use strict";
+__webpack_require__.r(__webpack_exports__);
+/* harmony export */ __webpack_require__.d(__webpack_exports__, {
+/* harmony export */   buildBlockPreview: () => (/* binding */ buildBlockPreview),
+/* harmony export */   renderBlockPreview: () => (/* binding */ renderBlockPreview)
+/* harmony export */ });
+/* harmony import */ var _block_xml_js__WEBPACK_IMPORTED_MODULE_0__ = __webpack_require__(/*! ./block-xml.js */ "./src/addons/addons/astras-copilot/agent/block-xml.js");
+/* harmony import */ var _tools_js__WEBPACK_IMPORTED_MODULE_1__ = __webpack_require__(/*! ./tools.js */ "./src/addons/addons/astras-copilot/agent/tools.js");
+/* harmony import */ var _scrathon_compiler_js__WEBPACK_IMPORTED_MODULE_2__ = __webpack_require__(/*! ./scrathon/compiler.js */ "./src/addons/addons/astras-copilot/agent/scrathon/compiler.js");
+/* harmony import */ var _scrathon_parser_js__WEBPACK_IMPORTED_MODULE_3__ = __webpack_require__(/*! ./scrathon/parser.js */ "./src/addons/addons/astras-copilot/agent/scrathon/parser.js");
+/**
+ * Render Scrathon source as native scratch-blocks SVG.
+ *
+ * A throw-away, off-screen Blockly workspace is used so the preview uses the
+ * same block definitions, translations, themes and extension blocks as the
+ * real editor. The workspace is always disposed and the main workspace is
+ * restored afterwards.
+ */
+
+
+
+
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+/**
+ * Resolve the target that a preview belongs to.
+ * @param {object} vm Scratch VM.
+ * @param {string} targetName Target name or id.
+ * @returns {object|null} Target.
+ */
+const resolveTarget = (vm, targetName) => {
+  const runtime = vm && vm.runtime;
+  if (!runtime) return null;
+  if (targetName && typeof runtime.getTargetById === 'function') {
+    const byId = runtime.getTargetById(targetName);
+    if (byId) return byId;
+  }
+  if (targetName && Array.isArray(runtime.targets)) {
+    const wanted = String(targetName).toLowerCase();
+    const byName = runtime.targets.find(target => {
+      const name = target && typeof target.getName === 'function' ? target.getName() : target && target.name;
+      return String(name || '').toLowerCase() === wanted;
+    });
+    if (byName) return byName;
+  }
+  if (typeof runtime.getEditingTarget === 'function') return runtime.getEditingTarget();
+  return null;
+};
+
+/**
+ * Recreate the project variables on the preview workspace so field ids resolve.
+ * @param {object} workspace Preview workspace.
+ * @param {object} target Preview target.
+ * @param {object} stage Stage target.
+ * @param {Array<object>} declarations New variables/lists from the compiler.
+ */
+const createPreviewVariables = (workspace, target, stage, declarations) => {
+  const addHolder = (holder, isLocal) => {
+    if (!holder || !holder.variables) return;
+    for (const variable of Object.values(holder.variables)) {
+      if (!variable || !variable.id) continue;
+      try {
+        workspace.createVariable(variable.name, variable.type || '', variable.id, isLocal, Boolean(variable.isCloud));
+      } catch (error) {
+        // Duplicate ids are harmless.
+      }
+    }
+  };
+  addHolder(target, Boolean(target && !target.isStage));
+  addHolder(stage, false);
+  for (const declaration of declarations || []) {
+    if (!declaration || !declaration.id) continue;
+    try {
+      workspace.createVariable(declaration.name, declaration.type || '', declaration.id, Boolean(declaration.isLocal), Boolean(declaration.isCloud));
+    } catch (error) {
+      // Duplicate ids are harmless.
+    }
+  }
+};
+
+/**
+ * Compile Scrathon source into preview XML.
+ * @param {object} vm Scratch VM.
+ * @param {string} targetName Target name or id.
+ * @param {string} code Scrathon source.
+ * @returns {{xml: string, declarations: Array<object>, target: object}} Preview data.
+ */
+const buildBlockPreview = (vm, targetName, code) => {
+  if (typeof code !== 'string' || !code.trim()) {
+    throw new Error('No code to preview.');
+  }
+  const file = (0,_scrathon_parser_js__WEBPACK_IMPORTED_MODULE_3__.parse)(code);
+  const compiled = (0,_scrathon_compiler_js__WEBPACK_IMPORTED_MODULE_2__.compileFile)(file, {
+    vm
+  });
+  const target = resolveTarget(vm, targetName || file.target);
+  if (!target) throw new Error('The preview target could not be found.');
+  const ctx = (0,_tools_js__WEBPACK_IMPORTED_MODULE_1__.makeVarContext)(vm, target);
+  const _buildScriptsXml = (0,_block_xml_js__WEBPACK_IMPORTED_MODULE_0__.buildScriptsXml)(compiled.scripts, ctx),
+    xml = _buildScriptsXml.xml,
+    declarations = _buildScriptsXml.declarations;
+  return {
+    xml,
+    declarations,
+    target
+  };
+};
+
+/**
+ * Hidden Blockly workspaces share global state (mainWorkspace and events), so
+ * previews must be rendered one at a time.
+ */
+let previewQueue = Promise.resolve();
+
+/** Reused off-screen workspace, created once. */
+let previewState = null;
+
+/**
+ * Get (or create) the shared off-screen preview workspace.
+ * @param {object} blockly scratch-blocks namespace.
+ * @returns {{workspace: object, container: HTMLElement}} Preview state.
+ */
+const getPreviewWorkspace = blockly => {
+  if (previewState && previewState.blockly === blockly) return previewState;
+  const container = document.createElement('div');
+  container.style.cssText = 'position:fixed;left:-100000px;top:0;width:1600px;height:1200px;overflow:hidden;pointer-events:none;';
+  document.body.appendChild(container);
+  const previousMain = blockly.mainWorkspace;
+  let workspace = null;
+  try {
+    const mainOptions = previousMain && previousMain.options ? previousMain.options : null;
+    workspace = blockly.inject(container, {
+      toolbox: null,
+      readOnly: true,
+      move: {
+        scrollbars: false,
+        drag: false,
+        wheel: false
+      },
+      scrollbars: false,
+      zoom: {
+        controls: false,
+        wheel: false,
+        startScale: 1,
+        minScale: 1,
+        maxScale: 1
+      },
+      grid: {
+        spacing: 40,
+        length: 2,
+        colour: 'transparent'
+      },
+      media: mainOptions ? mainOptions.pathToMedia : undefined,
+      colours: mainOptions ? mainOptions.colours : undefined,
+      comments: false,
+      collapse: false,
+      sounds: false
+    });
+  } finally {
+    blockly.mainWorkspace = previousMain;
+  }
+  previewState = {
+    blockly,
+    workspace,
+    container
+  };
+  return previewState;
+};
+
+/**
+ * Render Scrathon source as an SVG element.
+ * @param {object} options Options.
+ * @param {object} options.blockly scratch-blocks namespace.
+ * @param {object} options.vm Scratch VM.
+ * @param {string} options.targetName Target name or id.
+ * @param {string} options.code Scrathon source.
+ * @returns {Promise<SVGElement>} Rendered block SVG.
+ */
+const renderBlockPreviewNow = async _ref => {
+  let blockly = _ref.blockly,
+    vm = _ref.vm,
+    targetName = _ref.targetName,
+    code = _ref.code;
+  if (!blockly || !blockly.Xml || typeof blockly.inject !== 'function') {
+    throw new Error('scratch-blocks is not available.');
+  }
+  // Match the write path: detect missing built-in extension imports and make
+  // sure their scratch-blocks definitions are registered before rendering.
+  const preparedCode = await (0,_tools_js__WEBPACK_IMPORTED_MODULE_1__.prepareScrathonCodeAndExtensions)(vm, code);
+  const preview = buildBlockPreview(vm, targetName, preparedCode);
+  const stage = vm && vm.runtime && typeof vm.runtime.getTargetForStage === 'function' ? vm.runtime.getTargetForStage() : null;
+  const state = getPreviewWorkspace(blockly);
+  const workspace = state.workspace;
+  const previousMain = blockly.mainWorkspace;
+  const eventsEnabled = typeof blockly.Events.isEnabled === 'function' ? blockly.Events.isEnabled() : false;
+  try {
+    if (eventsEnabled) blockly.Events.disable();
+    blockly.mainWorkspace = workspace;
+    workspace.clear();
+    createPreviewVariables(workspace, preview.target, stage, preview.declarations);
+    const xmlDom = blockly.Xml.textToDom(preview.xml);
+    const unknownTypes = new Set();
+    for (const node of xmlDom.querySelectorAll('block, shadow')) {
+      const type = node.getAttribute('type');
+      if (type && !blockly.Blocks[type]) unknownTypes.add(type);
+    }
+    if (unknownTypes.size > 0) {
+      throw new Error("Unknown block type(s): ".concat(Array.from(unknownTypes).join(', ')));
+    }
+    const missingVariables = [];
+    for (const field of xmlDom.querySelectorAll('field[name="VARIABLE"], field[name="LIST"], field[name="BROADCAST_OPTION"]')) {
+      const id = field.getAttribute('id');
+      if (id && !workspace.getVariableById(id)) {
+        missingVariables.push("".concat(field.textContent || '(unnamed)', " (").concat(id, ")"));
+      }
+    }
+    if (missingVariables.length > 0) {
+      throw new Error("Missing variable model(s): ".concat(missingVariables.join(', ')));
+    }
+    blockly.Xml.domToWorkspace(xmlDom, workspace);
+    const canvas = typeof workspace.getCanvas === 'function' ? workspace.getCanvas() : null;
+    if (!canvas) throw new Error('The preview workspace has no canvas.');
+    const bbox = canvas.getBBox();
+    if (!bbox || !Number.isFinite(bbox.width) || !Number.isFinite(bbox.height)) {
+      throw new Error('The preview blocks have no measurable bounds.');
+    }
+    const clone = canvas.cloneNode(true);
+    clone.removeAttribute('transform');
+    if (clone.style) clone.style.transform = '';
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('xmlns', SVG_NS);
+    svg.setAttribute('xmlns:xlink', 'http://www.w3.org/1999/xlink');
+    svg.setAttribute('preserveAspectRatio', 'xMinYMin meet');
+    svg.setAttribute('class', 'sa-agent-blocks-svg');
+    const pad = 8;
+    const width = Math.max(1, Math.ceil(bbox.width + pad * 2));
+    const height = Math.max(1, Math.ceil(bbox.height + pad * 2));
+    svg.setAttribute('viewBox', "".concat(bbox.x - pad, " ").concat(bbox.y - pad, " ").concat(width, " ").concat(height));
+    svg.setAttribute('width', String(width));
+    svg.setAttribute('height', String(height));
+    const parentSvg = typeof workspace.getParentSvg === 'function' ? workspace.getParentSvg() : null;
+    const defs = parentSvg ? parentSvg.querySelector('defs') : null;
+    if (defs) svg.appendChild(defs.cloneNode(true));
+    svg.appendChild(clone);
+    return svg;
+  } finally {
+    blockly.mainWorkspace = previousMain;
+    if (eventsEnabled) blockly.Events.enable();
+  }
+};
+
+/**
+ * Render Scrathon source as an SVG element, serialised with other previews.
+ * @param {object} options Options; see renderBlockPreviewNow.
+ * @returns {Promise<SVGElement>} Rendered block SVG.
+ */
+const renderBlockPreview = options => {
+  const run = () => renderBlockPreviewNow(options);
+  const result = previewQueue.then(run, run);
+  previewQueue = result.catch(() => {});
+  return result;
+};
+
+/***/ },
+
 /***/ "./src/addons/addons/astras-copilot/agent/block-xml.js"
 /*!*************************************************************!*\
   !*** ./src/addons/addons/astras-copilot/agent/block-xml.js ***!
@@ -1312,6 +1584,7 @@ const CORE_TEMPLATES = {
   looks_nextbackdrop: 'next backdrop',
   looks_gotofrontback: 'go to {FRONT_BACK} layer',
   looks_goforwardbackward: 'go {FORWARD_BACKWARD} {NUMBER} layers',
+  looks_goforwardbackwardlayers: 'go {FORWARD_BACKWARD} {NUM} layers',
   looks_changeeffectby: 'change {EFFECT} effect by {CHANGE}',
   looks_seteffectto: 'set {EFFECT} effect to {VALUE}',
   looks_cleargraphiceffects: 'clear graphic effects',
@@ -9885,17 +10158,21 @@ __webpack_require__.r(__webpack_exports__);
 /* harmony import */ var _lib_tw_recolor_build_icon_undo_svg__WEBPACK_IMPORTED_MODULE_12__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-undo.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-undo.svg");
 /* harmony import */ var _lib_tw_recolor_build_icon_retry_svg__WEBPACK_IMPORTED_MODULE_13__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-retry.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-retry.svg");
 /* harmony import */ var _lib_tw_recolor_build_icon_branch_svg__WEBPACK_IMPORTED_MODULE_14__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-branch.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-branch.svg");
-/* harmony import */ var _ui_side_bar_side_bar_js__WEBPACK_IMPORTED_MODULE_15__ = __webpack_require__(/*! ../../ui/side-bar/side-bar.js */ "./src/addons/ui/side-bar/side-bar.js");
-/* harmony import */ var _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_16__ = __webpack_require__(/*! ../../ui/bottom-panel/bottom-panel.js */ "./src/addons/ui/bottom-panel/bottom-panel.js");
-/* harmony import */ var _agent_client_js__WEBPACK_IMPORTED_MODULE_17__ = __webpack_require__(/*! ./agent/client.js */ "./src/addons/addons/astras-copilot/agent/client.js");
-/* harmony import */ var _agent_dsl_js__WEBPACK_IMPORTED_MODULE_18__ = __webpack_require__(/*! ./agent/dsl.js */ "./src/addons/addons/astras-copilot/agent/dsl.js");
-/* harmony import */ var _agent_markdown_js__WEBPACK_IMPORTED_MODULE_19__ = __webpack_require__(/*! ./agent/markdown.js */ "./src/addons/addons/astras-copilot/agent/markdown.js");
-/* harmony import */ var _agent_loop_js__WEBPACK_IMPORTED_MODULE_20__ = __webpack_require__(/*! ./agent/loop.js */ "./src/addons/addons/astras-copilot/agent/loop.js");
-/* harmony import */ var _agent_prompt_js__WEBPACK_IMPORTED_MODULE_21__ = __webpack_require__(/*! ./agent/prompt.js */ "./src/addons/addons/astras-copilot/agent/prompt.js");
-/* harmony import */ var _agent_tools_js__WEBPACK_IMPORTED_MODULE_22__ = __webpack_require__(/*! ./agent/tools.js */ "./src/addons/addons/astras-copilot/agent/tools.js");
-/* harmony import */ var _agent_scrathon_window_js__WEBPACK_IMPORTED_MODULE_23__ = __webpack_require__(/*! ./agent/scrathon/window.js */ "./src/addons/addons/astras-copilot/agent/scrathon/window.js");
-/* harmony import */ var _agent_scrathon_diff_js__WEBPACK_IMPORTED_MODULE_24__ = __webpack_require__(/*! ./agent/scrathon/diff.js */ "./src/addons/addons/astras-copilot/agent/scrathon/diff.js");
-/* harmony import */ var _agent_writer_js__WEBPACK_IMPORTED_MODULE_25__ = __webpack_require__(/*! ./agent/writer.js */ "./src/addons/addons/astras-copilot/agent/writer.js");
+/* harmony import */ var _lib_tw_recolor_build_icon_diff_text_svg__WEBPACK_IMPORTED_MODULE_15__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-diff-text.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-diff-text.svg");
+/* harmony import */ var _lib_tw_recolor_build_icon_diff_blocks_svg__WEBPACK_IMPORTED_MODULE_16__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-diff-blocks.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-diff-blocks.svg");
+/* harmony import */ var _lib_tw_recolor_build_icon_exchange_svg__WEBPACK_IMPORTED_MODULE_17__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-exchange.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-exchange.svg");
+/* harmony import */ var _ui_side_bar_side_bar_js__WEBPACK_IMPORTED_MODULE_18__ = __webpack_require__(/*! ../../ui/side-bar/side-bar.js */ "./src/addons/ui/side-bar/side-bar.js");
+/* harmony import */ var _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_19__ = __webpack_require__(/*! ../../ui/bottom-panel/bottom-panel.js */ "./src/addons/ui/bottom-panel/bottom-panel.js");
+/* harmony import */ var _agent_client_js__WEBPACK_IMPORTED_MODULE_20__ = __webpack_require__(/*! ./agent/client.js */ "./src/addons/addons/astras-copilot/agent/client.js");
+/* harmony import */ var _agent_dsl_js__WEBPACK_IMPORTED_MODULE_21__ = __webpack_require__(/*! ./agent/dsl.js */ "./src/addons/addons/astras-copilot/agent/dsl.js");
+/* harmony import */ var _agent_markdown_js__WEBPACK_IMPORTED_MODULE_22__ = __webpack_require__(/*! ./agent/markdown.js */ "./src/addons/addons/astras-copilot/agent/markdown.js");
+/* harmony import */ var _agent_loop_js__WEBPACK_IMPORTED_MODULE_23__ = __webpack_require__(/*! ./agent/loop.js */ "./src/addons/addons/astras-copilot/agent/loop.js");
+/* harmony import */ var _agent_prompt_js__WEBPACK_IMPORTED_MODULE_24__ = __webpack_require__(/*! ./agent/prompt.js */ "./src/addons/addons/astras-copilot/agent/prompt.js");
+/* harmony import */ var _agent_tools_js__WEBPACK_IMPORTED_MODULE_25__ = __webpack_require__(/*! ./agent/tools.js */ "./src/addons/addons/astras-copilot/agent/tools.js");
+/* harmony import */ var _agent_scrathon_window_js__WEBPACK_IMPORTED_MODULE_26__ = __webpack_require__(/*! ./agent/scrathon/window.js */ "./src/addons/addons/astras-copilot/agent/scrathon/window.js");
+/* harmony import */ var _agent_scrathon_diff_js__WEBPACK_IMPORTED_MODULE_27__ = __webpack_require__(/*! ./agent/scrathon/diff.js */ "./src/addons/addons/astras-copilot/agent/scrathon/diff.js");
+/* harmony import */ var _agent_block_preview_js__WEBPACK_IMPORTED_MODULE_28__ = __webpack_require__(/*! ./agent/block-preview.js */ "./src/addons/addons/astras-copilot/agent/block-preview.js");
+/* harmony import */ var _agent_writer_js__WEBPACK_IMPORTED_MODULE_29__ = __webpack_require__(/*! ./agent/writer.js */ "./src/addons/addons/astras-copilot/agent/writer.js");
 function _slicedToArray(r, e) { return _arrayWithHoles(r) || _iterableToArrayLimit(r, e) || _unsupportedIterableToArray(r, e) || _nonIterableRest(); }
 function _nonIterableRest() { throw new TypeError("Invalid attempt to destructure non-iterable instance.\nIn order to be iterable, non-array objects must have a [Symbol.iterator]() method."); }
 function _unsupportedIterableToArray(r, a) { if (r) { if ("string" == typeof r) return _arrayLikeToArray(r, a); var t = {}.toString.call(r).slice(8, -1); return "Object" === t && r.constructor && (t = r.constructor.name), "Map" === t || "Set" === t ? Array.from(r) : "Arguments" === t || /^(?:Ui|I)nt(?:8|16|32)(?:Clamped)?Array$/.test(t) ? _arrayLikeToArray(r, a) : void 0; } }
@@ -9933,12 +10210,19 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
 
 
 
+
+
+
+
 const PLUGIN_ID = 'astras-copilot';
 const CONFIG_KEY = 'astras-agent-config-v2';
 const HISTORY_KEY = 'astras-agent-history-v2';
 const CONVERSATIONS_KEY = 'astras-agent-conversations-v1';
 const POSITION_KEY = 'AEAstrasCopilotPosition';
 const WRITE_ENABLED_KEY = 'astras-agent-write-enabled-v1';
+const DIFF_VIEW_KEY = 'astras-agent-diff-view-v1';
+const DIFF_VIEW_TEXT = 'text';
+const DIFF_VIEW_BLOCKS = 'blocks';
 const MAX_HISTORY_MESSAGES = 40;
 const MAX_CONVERSATIONS = 30;
 const WIDE_LAYOUT_MIN_WIDTH = 560;
@@ -10066,6 +10350,30 @@ const loadWriteEnabled = () => {
 const saveWriteEnabled = enabled => {
   try {
     localStorage.setItem(WRITE_ENABLED_KEY, enabled ? 'true' : 'false');
+  } catch (error) {
+    // Ignore storage failures.
+  }
+};
+
+/**
+ * Load the preferred diff review view.
+ * @returns {string} 'text' or 'blocks'.
+ */
+const loadDiffViewMode = () => {
+  try {
+    return localStorage.getItem(DIFF_VIEW_KEY) === DIFF_VIEW_TEXT ? DIFF_VIEW_TEXT : DIFF_VIEW_BLOCKS;
+  } catch (error) {
+    return DIFF_VIEW_BLOCKS;
+  }
+};
+
+/**
+ * Persist the preferred diff review view.
+ * @param {string} mode 'text' or 'blocks'.
+ */
+const saveDiffViewMode = mode => {
+  try {
+    localStorage.setItem(DIFF_VIEW_KEY, mode);
   } catch (error) {
     // Ignore storage failures.
   }
@@ -10236,7 +10544,7 @@ const saveConversations = state => {
  * @param {string} content Message content.
  */
 const renderFormattedContent = (container, content) => {
-  container.appendChild((0,_agent_markdown_js__WEBPACK_IMPORTED_MODULE_19__.renderMarkdown)(content));
+  container.appendChild((0,_agent_markdown_js__WEBPACK_IMPORTED_MODULE_22__.renderMarkdown)(content));
 };
 
 /**
@@ -10329,6 +10637,7 @@ const createIcon = (iconSource, className) => {
   let modelSelectElement = null;
   let modelsInput = null;
   let writeEnabled = loadWriteEnabled();
+  let diffViewMode = loadDiffViewMode();
   const approvedConversations = new Set();
   let temperatureInput = null;
   let maxTokensInput = null;
@@ -10478,8 +10787,8 @@ const createIcon = (iconSource, className) => {
    * @returns {object} Estimated token count and message count.
    */
   const estimateContextUsage = () => {
-    const history = chatMessages.filter(message => message && (message.role === 'user' || message.role === 'assistant') && typeof message.content === 'string' && message.content.trim()).slice(-_agent_loop_js__WEBPACK_IMPORTED_MODULE_20__.MAX_CONTEXT_MESSAGES);
-    let tokens = estimateTextTokens((0,_agent_prompt_js__WEBPACK_IMPORTED_MODULE_21__.buildSystemPrompt)()) + estimateTextTokens(JSON.stringify(_agent_tools_js__WEBPACK_IMPORTED_MODULE_22__.TOOL_DEFINITIONS));
+    const history = chatMessages.filter(message => message && (message.role === 'user' || message.role === 'assistant') && typeof message.content === 'string' && message.content.trim()).slice(-_agent_loop_js__WEBPACK_IMPORTED_MODULE_23__.MAX_CONTEXT_MESSAGES);
+    let tokens = estimateTextTokens((0,_agent_prompt_js__WEBPACK_IMPORTED_MODULE_24__.buildSystemPrompt)()) + estimateTextTokens(JSON.stringify(_agent_tools_js__WEBPACK_IMPORTED_MODULE_25__.TOOL_DEFINITIONS));
     for (const message of history) {
       tokens += estimateTextTokens(message.content) + 4;
     }
@@ -10536,7 +10845,7 @@ const createIcon = (iconSource, className) => {
     updateComposer();
     setStatus(msg('status-compressing'));
     try {
-      const response = await (0,_agent_client_js__WEBPACK_IMPORTED_MODULE_17__.callChatCompletion)({
+      const response = await (0,_agent_client_js__WEBPACK_IMPORTED_MODULE_20__.callChatCompletion)({
         config: _objectSpread(_objectSpread({}, config), {}, {
           stream: false
         }),
@@ -10996,15 +11305,15 @@ const createIcon = (iconSource, className) => {
       // inside the reasoning box to read earlier text.
       const followReasoning = isElementNearBottom(streamingReasoningBody);
       streamingReasoningBody.textContent = '';
-      streamingReasoningBody.appendChild((0,_agent_markdown_js__WEBPACK_IMPORTED_MODULE_19__.renderMarkdown)(streamingReasoning));
+      streamingReasoningBody.appendChild((0,_agent_markdown_js__WEBPACK_IMPORTED_MODULE_22__.renderMarkdown)(streamingReasoning));
       if (followReasoning) {
         streamingReasoningBody.scrollTop = streamingReasoningBody.scrollHeight;
       }
       streamingReasoningElement.querySelector('summary').textContent = msg(streamingText ? 'reasoning-title' : 'reasoning-active');
     }
-    const content = streamingSanitize ? (0,_agent_dsl_js__WEBPACK_IMPORTED_MODULE_18__.replaceInternalIds)(vm, streamingText) : streamingText;
+    const content = streamingSanitize ? (0,_agent_dsl_js__WEBPACK_IMPORTED_MODULE_21__.replaceInternalIds)(vm, streamingText) : streamingText;
     streamingBubble.textContent = '';
-    streamingBubble.appendChild((0,_agent_markdown_js__WEBPACK_IMPORTED_MODULE_19__.renderMarkdown)(content));
+    streamingBubble.appendChild((0,_agent_markdown_js__WEBPACK_IMPORTED_MODULE_22__.renderMarkdown)(content));
     streamingBubble.hidden = !streamingText;
     if (stick) scrollToBottom();
   };
@@ -11166,7 +11475,7 @@ const createIcon = (iconSource, className) => {
         }
         const rootBlock = blocks && blocks[rootId] || block;
         try {
-          return (0,_agent_dsl_js__WEBPACK_IMPORTED_MODULE_18__.getBlockLabel)(vm, rootBlock.opcode, rootBlock.mutation);
+          return (0,_agent_dsl_js__WEBPACK_IMPORTED_MODULE_21__.getBlockLabel)(vm, rootBlock.opcode, rootBlock.mutation);
         } catch (error) {
           return '';
         }
@@ -11341,7 +11650,7 @@ const createIcon = (iconSource, className) => {
     summary.textContent = msg(active ? 'reasoning-active' : 'reasoning-title');
     const body = document.createElement('div');
     body.className = 'sa-agent-reasoning-body';
-    body.appendChild((0,_agent_markdown_js__WEBPACK_IMPORTED_MODULE_19__.renderMarkdown)(text));
+    body.appendChild((0,_agent_markdown_js__WEBPACK_IMPORTED_MODULE_22__.renderMarkdown)(text));
     details.appendChild(summary);
     details.appendChild(body);
     return details;
@@ -11389,6 +11698,169 @@ const createIcon = (iconSource, className) => {
   };
 
   /**
+   * Build the Scrathon/Blocks segmented control.
+   * @returns {{element: HTMLElement, update: Function, onSelect: (Function|null)}} Toggle control.
+   */
+  const buildDiffViewToggle = () => {
+    const group = document.createElement('div');
+    group.className = 'sa-agent-diff-view-toggle';
+    group.setAttribute('role', 'group');
+    const buttons = new Map();
+    const options = [[DIFF_VIEW_TEXT, msg('diff-view-text'), _lib_tw_recolor_build_icon_diff_text_svg__WEBPACK_IMPORTED_MODULE_15__["default"]], [DIFF_VIEW_BLOCKS, msg('diff-view-blocks'), _lib_tw_recolor_build_icon_diff_blocks_svg__WEBPACK_IMPORTED_MODULE_16__["default"]]];
+    const control = {
+      element: group,
+      onSelect: null,
+      update: mode => {
+        for (const _ref3 of buttons) {
+          var _ref4 = _slicedToArray(_ref3, 2);
+          const key = _ref4[0];
+          const button = _ref4[1];
+          const active = key === mode;
+          button.classList.toggle('is-active', active);
+          button.setAttribute('aria-pressed', active ? 'true' : 'false');
+        }
+      }
+    };
+    for (const _ref5 of options) {
+      var _ref6 = _slicedToArray(_ref5, 3);
+      const mode = _ref6[0];
+      const label = _ref6[1];
+      const iconSource = _ref6[2];
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'sa-agent-diff-view-button';
+      button.title = label;
+      button.setAttribute('aria-label', label);
+      button.appendChild(createIcon(iconSource, 'sa-agent-diff-view-icon'));
+      button.addEventListener('click', () => {
+        if (typeof control.onSelect === 'function') control.onSelect(mode);
+      });
+      buttons.set(mode, button);
+      group.appendChild(button);
+    }
+    control.update(diffViewMode);
+    return control;
+  };
+
+  /**
+   * Remember the preferred diff view for newly rendered cards.
+   * @param {string} mode 'text' or 'blocks'.
+   */
+  const rememberDiffViewMode = mode => {
+    if (mode !== DIFF_VIEW_TEXT && mode !== DIFF_VIEW_BLOCKS) return;
+    diffViewMode = mode;
+    saveDiffViewMode(mode);
+  };
+
+  /**
+   * Render a script as ScratchBlocks SVG.
+   * @param {HTMLElement} container Target container.
+   * @param {Array<object>} pairs Script pairs `{label, code, kind}`.
+   */
+  const renderScratchBlocksView = async (container, pairs) => {
+    container.textContent = '';
+    const grid = document.createElement('div');
+    grid.className = 'sa-agent-blocks-grid';
+    container.appendChild(grid);
+    let blockly;
+    try {
+      blockly = await ensureBlockly();
+    } catch (error) {
+      const note = document.createElement('div');
+      note.className = 'sa-agent-blocks-error';
+      note.textContent = msg('blocks-preview-error', {
+        message: error && error.message ? error.message : String(error)
+      });
+      grid.appendChild(note);
+      return;
+    }
+    for (const pair of pairs) {
+      if (!pair || typeof pair.code !== 'string' || !pair.code.trim()) continue;
+      const section = document.createElement('div');
+      section.className = 'sa-agent-blocks-section';
+      if (pair.kind) section.classList.add("is-".concat(pair.kind));
+      const label = document.createElement('div');
+      label.className = 'sa-agent-blocks-label';
+      label.textContent = pair.label || '';
+      section.appendChild(label);
+      try {
+        const svg = await (0,_agent_block_preview_js__WEBPACK_IMPORTED_MODULE_28__.renderBlockPreview)({
+          blockly,
+          vm,
+          targetName: pair.target,
+          code: pair.code
+        });
+        if (!svg) throw new Error('The preview returned no SVG.');
+        section.appendChild(svg);
+      } catch (error) {
+        if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+          console.warn('[Astra Copilot] Failed to render block preview:', pair.label, error);
+        }
+        const reason = error && error.message ? error.message : String(error);
+        const note = document.createElement('div');
+        note.className = 'sa-agent-blocks-error';
+        note.textContent = msg('blocks-preview-error', {
+          message: reason
+        });
+        note.title = reason;
+        const code = document.createElement('pre');
+        code.className = 'sa-agent-blocks-fallback';
+        code.textContent = pair.code;
+        section.appendChild(note);
+        section.appendChild(code);
+      }
+      grid.appendChild(section);
+    }
+    if (grid.children.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'sa-agent-blocks-empty';
+      empty.textContent = msg('blocks-preview-empty');
+      grid.appendChild(empty);
+    }
+  };
+
+  /**
+   * Attach a text/blocks view switch to a diff card.
+   * @param {object} options Options.
+   * @param {HTMLElement} options.textView Text view container.
+   * @param {HTMLElement} options.blocksView Blocks view container.
+   * @param {Array<object>} options.pairs Script pairs.
+   * @param {object} options.toggle Toggle control.
+   */
+  const attachDiffView = _ref7 => {
+    let textView = _ref7.textView,
+      blocksView = _ref7.blocksView,
+      pairs = _ref7.pairs,
+      toggle = _ref7.toggle;
+    let rendered = false;
+    let rendering = false;
+    const renderBlocks = async () => {
+      if (rendered || rendering) return;
+      rendering = true;
+      try {
+        await renderScratchBlocksView(blocksView, pairs);
+        // eslint-disable-next-line require-atomic-updates
+        rendered = true;
+      } finally {
+        // eslint-disable-next-line require-atomic-updates
+        rendering = false;
+      }
+    };
+    const apply = mode => {
+      const showBlocks = mode === DIFF_VIEW_BLOCKS;
+      textView.style.display = showBlocks ? 'none' : '';
+      blocksView.style.display = showBlocks ? 'block' : 'none';
+      toggle.update(mode);
+      if (showBlocks) renderBlocks().catch(() => {});
+    };
+    toggle.onSelect = mode => {
+      rememberDiffViewMode(mode);
+      apply(mode);
+    };
+    apply(diffViewMode);
+  };
+
+  /**
    * Build an in-chat visual code diff card.
    * @param {object} diff Diff data produced by computeToolDiff/computeScopeDiff.
    * @returns {HTMLElement} Diff card element.
@@ -11431,8 +11903,10 @@ const createIcon = (iconSource, className) => {
       statDel.textContent = "-".concat(diff.totalDel);
       stats.appendChild(statDel);
     }
+    const toggle = buildDiffViewToggle();
     header.appendChild(titleGroup);
     header.appendChild(stats);
+    header.appendChild(toggle.element);
     card.appendChild(header);
     const body = document.createElement('div');
     body.className = 'sa-agent-diff-body';
@@ -11493,6 +11967,35 @@ const createIcon = (iconSource, className) => {
       body.appendChild(scriptSection);
     }
     card.appendChild(body);
+    const blocksView = document.createElement('div');
+    blocksView.className = 'sa-agent-blocks-view';
+    card.appendChild(blocksView);
+    const pairs = [];
+    for (const script of diff.scripts) {
+      const title = script.title || 'Script';
+      if (script.oldCode && script.oldCode.trim()) {
+        pairs.push({
+          label: "".concat(title, " \xB7 ").concat(msg('diff-before')),
+          code: script.oldCode,
+          kind: 'before',
+          target: diff.target
+        });
+      }
+      if (script.newCode && script.newCode.trim()) {
+        pairs.push({
+          label: "".concat(title, " \xB7 ").concat(msg('diff-after')),
+          code: script.newCode,
+          kind: 'after',
+          target: diff.target
+        });
+      }
+    }
+    attachDiffView({
+      textView: body,
+      blocksView,
+      pairs,
+      toggle
+    });
     return card;
   };
 
@@ -11724,6 +12227,8 @@ const createIcon = (iconSource, className) => {
       }
       meta.appendChild(stats);
     }
+    const toggle = buildDiffViewToggle();
+    meta.appendChild(toggle.element);
     const badge = document.createElement('span');
     badge.className = "sa-agent-code-edit-status sa-agent-status-".concat(status);
     badge.textContent = formatTraceStatus(status);
@@ -11757,7 +12262,7 @@ const createIcon = (iconSource, className) => {
             hunkHeader.textContent = hunk.header;
             table.appendChild(hunkHeader);
           }
-          const splitRows = (0,_agent_scrathon_diff_js__WEBPACK_IMPORTED_MODULE_24__.buildSideBySideRows)(hunk.lines || []);
+          const splitRows = (0,_agent_scrathon_diff_js__WEBPACK_IMPORTED_MODULE_27__.buildSideBySideRows)(hunk.lines || []);
           for (const rowData of splitRows) {
             const row = document.createElement('div');
             row.className = 'sa-agent-split-row';
@@ -11848,6 +12353,44 @@ const createIcon = (iconSource, className) => {
       content.appendChild(empty);
     }
     container.appendChild(content);
+    const blocksView = document.createElement('div');
+    blocksView.className = 'sa-agent-blocks-view';
+    container.appendChild(blocksView);
+    const pairs = [];
+    if (scripts) {
+      for (const script of scripts) {
+        const title = script.title || 'Script';
+        if (script.oldCode && script.oldCode.trim()) {
+          pairs.push({
+            label: "".concat(title, " \xB7 ").concat(msg('diff-before')),
+            code: script.oldCode,
+            kind: 'before',
+            target: targetName
+          });
+        }
+        if (script.newCode && script.newCode.trim()) {
+          pairs.push({
+            label: "".concat(title, " \xB7 ").concat(msg('diff-after')),
+            code: script.newCode,
+            kind: 'after',
+            target: targetName
+          });
+        }
+      }
+    } else if (entry.args && typeof entry.args.code === 'string' && entry.args.code.trim()) {
+      pairs.push({
+        label: msg('diff-after'),
+        code: entry.args.code,
+        kind: 'after',
+        target: targetName
+      });
+    }
+    attachDiffView({
+      textView: content,
+      blocksView,
+      pairs,
+      toggle
+    });
 
     // Approval controls when awaiting approval
     if (interactive && status === 'awaiting' && entry.id) {
@@ -12279,7 +12822,7 @@ const createIcon = (iconSource, className) => {
     cancelCompression();
     if (!activeController) return;
     requestGeneration++;
-    const partial = streamingText ? streamingSanitize ? (0,_agent_dsl_js__WEBPACK_IMPORTED_MODULE_18__.replaceInternalIds)(vm, streamingText) : streamingText : '';
+    const partial = streamingText ? streamingSanitize ? (0,_agent_dsl_js__WEBPACK_IMPORTED_MODULE_21__.replaceInternalIds)(vm, streamingText) : streamingText : '';
     cancelAllApprovals();
     commitLiveTrace(partial, false, msg('status-stopped'));
     activeController.abort();
@@ -12395,7 +12938,7 @@ const createIcon = (iconSource, className) => {
     const generation = ++requestGeneration;
     activeController = controller;
     try {
-      const result = await (0,_agent_loop_js__WEBPACK_IMPORTED_MODULE_20__.runAgent)({
+      const result = await (0,_agent_loop_js__WEBPACK_IMPORTED_MODULE_23__.runAgent)({
         vm,
         config,
         messages: chatMessages.map(message => ({
@@ -12512,7 +13055,7 @@ const createIcon = (iconSource, className) => {
       updateContextUsage();
     } catch (error) {
       if (generation !== requestGeneration || conversationId !== activeConversationId) return;
-      const partial = streamingText ? streamingSanitize ? (0,_agent_dsl_js__WEBPACK_IMPORTED_MODULE_18__.replaceInternalIds)(vm, streamingText) : streamingText : '';
+      const partial = streamingText ? streamingSanitize ? (0,_agent_dsl_js__WEBPACK_IMPORTED_MODULE_21__.replaceInternalIds)(vm, streamingText) : streamingText : '';
       const aborted = error && error.name === 'AbortError';
       const notice = aborted ? msg('status-stopped') : "".concat(msg('error-prefix'), " ").concat(error && error.message ? error.message : String(error));
       commitLiveTrace(partial, !aborted, notice, {
@@ -12592,7 +13135,7 @@ const createIcon = (iconSource, className) => {
   const updateRequestPreview = () => {
     if (!requestPreviewElement) return;
     try {
-      const body = (0,_agent_loop_js__WEBPACK_IMPORTED_MODULE_20__.buildRequestPreview)({
+      const body = (0,_agent_loop_js__WEBPACK_IMPORTED_MODULE_23__.buildRequestPreview)({
         config: buildPreviewConfig(),
         messages: chatMessages,
         writeEnabled
@@ -12668,10 +13211,10 @@ const createIcon = (iconSource, className) => {
         if (!parsedHeaders || typeof parsedHeaders !== 'object' || Array.isArray(parsedHeaders)) {
           throw new Error('Invalid headers');
         }
-        for (const _ref3 of Object.entries(parsedHeaders)) {
-          var _ref4 = _slicedToArray(_ref3, 2);
-          const key = _ref4[0];
-          const value = _ref4[1];
+        for (const _ref8 of Object.entries(parsedHeaders)) {
+          var _ref9 = _slicedToArray(_ref8, 2);
+          const key = _ref9[0];
+          const value = _ref9[1];
           if (typeof value !== 'string') throw new Error('Invalid headers');
           headers[key] = value;
         }
@@ -12983,7 +13526,7 @@ const createIcon = (iconSource, className) => {
     writeQueue = next.catch(() => {});
     return next;
   };
-  (0,_agent_writer_js__WEBPACK_IMPORTED_MODULE_25__.setApplier)(applyWrite);
+  (0,_agent_writer_js__WEBPACK_IMPORTED_MODULE_29__.setApplier)(applyWrite);
 
   /**
    * Build the conversation UI.
@@ -13090,10 +13633,10 @@ const createIcon = (iconSource, className) => {
     scrathonButton.className = 'sa-agent-icon-button sa-agent-scrathon-button';
     scrathonButton.title = msg('scrathon');
     scrathonButton.setAttribute('aria-label', msg('scrathon'));
-    scrathonButton.appendChild(createIcon(_lib_tw_recolor_build_icon_build_svg__WEBPACK_IMPORTED_MODULE_10__["default"], 'sa-agent-scrathon-icon'));
+    scrathonButton.appendChild(createIcon(_lib_tw_recolor_build_icon_exchange_svg__WEBPACK_IMPORTED_MODULE_17__["default"], 'sa-agent-scrathon-icon'));
     scrathonButton.addEventListener('click', () => {
       if (!scrathonWindow) {
-        scrathonWindow = (0,_agent_scrathon_window_js__WEBPACK_IMPORTED_MODULE_23__.createScrathonWindow)({
+        scrathonWindow = (0,_agent_scrathon_window_js__WEBPACK_IMPORTED_MODULE_26__.createScrathonWindow)({
           vm,
           msg
         });
@@ -13295,9 +13838,9 @@ const createIcon = (iconSource, className) => {
    */
   const isChatVisible = () => {
     if (currentPosition === POSITION_TYPES.SIDEBAR) {
-      return _ui_side_bar_side_bar_js__WEBPACK_IMPORTED_MODULE_15__["default"].isOpen() && _ui_side_bar_side_bar_js__WEBPACK_IMPORTED_MODULE_15__["default"].getActivePlugin() === PLUGIN_ID;
+      return _ui_side_bar_side_bar_js__WEBPACK_IMPORTED_MODULE_18__["default"].isOpen() && _ui_side_bar_side_bar_js__WEBPACK_IMPORTED_MODULE_18__["default"].getActivePlugin() === PLUGIN_ID;
     }
-    return _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_16__["default"].isOpen() && _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_16__["default"].getActivePlugin() === PLUGIN_ID;
+    return _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_19__["default"].isOpen() && _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_19__["default"].getActivePlugin() === PLUGIN_ID;
   };
 
   /**
@@ -13306,9 +13849,9 @@ const createIcon = (iconSource, className) => {
    */
   const openChatAt = position => {
     if (position === POSITION_TYPES.SIDEBAR) {
-      _ui_side_bar_side_bar_js__WEBPACK_IMPORTED_MODULE_15__["default"].switchTo(PLUGIN_ID);
+      _ui_side_bar_side_bar_js__WEBPACK_IMPORTED_MODULE_18__["default"].switchTo(PLUGIN_ID);
     } else {
-      _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_16__["default"].switchTo(PLUGIN_ID);
+      _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_19__["default"].switchTo(PLUGIN_ID);
     }
     updateToggleButtonState();
     requestAnimationFrame(() => {
@@ -13323,9 +13866,9 @@ const createIcon = (iconSource, className) => {
    */
   const closeChatAt = position => {
     if (position === POSITION_TYPES.SIDEBAR) {
-      if (_ui_side_bar_side_bar_js__WEBPACK_IMPORTED_MODULE_15__["default"].getActivePlugin() === PLUGIN_ID) _ui_side_bar_side_bar_js__WEBPACK_IMPORTED_MODULE_15__["default"].close();
-    } else if (_ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_16__["default"].getActivePlugin() === PLUGIN_ID) {
-      _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_16__["default"].close();
+      if (_ui_side_bar_side_bar_js__WEBPACK_IMPORTED_MODULE_18__["default"].getActivePlugin() === PLUGIN_ID) _ui_side_bar_side_bar_js__WEBPACK_IMPORTED_MODULE_18__["default"].close();
+    } else if (_ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_19__["default"].getActivePlugin() === PLUGIN_ID) {
+      _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_19__["default"].close();
     }
     updateToggleButtonState();
   };
@@ -13392,10 +13935,10 @@ const createIcon = (iconSource, className) => {
       });
       if (!placed) tabBar.appendChild(sidebarToggleButton);
     } else {
-      const buttonBar = _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_16__["default"].getButtonBar();
+      const buttonBar = _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_19__["default"].getButtonBar();
       if (buttonBar) buttonBar.appendChild(bottomToggleButton);
     }
-    _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_16__["default"].updateButtonBarVisibility();
+    _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_19__["default"].updateButtonBarVisibility();
     updateToggleButtonState();
   };
 
@@ -13404,8 +13947,8 @@ const createIcon = (iconSource, className) => {
    */
   const updateToggleButtonState = () => {
     if (!sidebarToggleButton || !bottomToggleButton) return;
-    const sidebarActive = _ui_side_bar_side_bar_js__WEBPACK_IMPORTED_MODULE_15__["default"].isOpen() && _ui_side_bar_side_bar_js__WEBPACK_IMPORTED_MODULE_15__["default"].getActivePlugin() === PLUGIN_ID;
-    const bottomActive = _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_16__["default"].isOpen() && _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_16__["default"].getActivePlugin() === PLUGIN_ID;
+    const sidebarActive = _ui_side_bar_side_bar_js__WEBPACK_IMPORTED_MODULE_18__["default"].isOpen() && _ui_side_bar_side_bar_js__WEBPACK_IMPORTED_MODULE_18__["default"].getActivePlugin() === PLUGIN_ID;
+    const bottomActive = _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_19__["default"].isOpen() && _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_19__["default"].getActivePlugin() === PLUGIN_ID;
     sidebarToggleButton.classList.toggle('sa-agent-toggle-active', sidebarActive);
     sidebarToggleButton.classList.toggle('is-selected', sidebarActive);
     sidebarToggleButton.setAttribute('aria-selected', sidebarActive ? 'true' : 'false');
@@ -13563,7 +14106,7 @@ const createIcon = (iconSource, className) => {
     updateToggleButtonPlacement();
   };
   buildChatUI();
-  _ui_side_bar_side_bar_js__WEBPACK_IMPORTED_MODULE_15__["default"].register(PLUGIN_ID, chatContainer, {
+  _ui_side_bar_side_bar_js__WEBPACK_IMPORTED_MODULE_18__["default"].register(PLUGIN_ID, chatContainer, {
     onActivate: () => {
       if (sidebarToggleButton) {
         sidebarToggleButton.classList.add('sa-agent-toggle-active', 'is-selected');
@@ -13583,7 +14126,7 @@ const createIcon = (iconSource, className) => {
       handleDeactivate();
     }
   });
-  _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_16__["default"].register(PLUGIN_ID, chatContainer, {
+  _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_19__["default"].register(PLUGIN_ID, chatContainer, {
     onActivate: () => {
       if (bottomToggleButton) {
         bottomToggleButton.classList.add('sa-agent-toggle-active');
@@ -13652,7 +14195,7 @@ const createIcon = (iconSource, className) => {
       cancelAnimationFrame(focusFrame);
       focusFrame = 0;
     }
-    const partial = streamingText ? streamingSanitize ? (0,_agent_dsl_js__WEBPACK_IMPORTED_MODULE_18__.replaceInternalIds)(vm, streamingText) : streamingText : '';
+    const partial = streamingText ? streamingSanitize ? (0,_agent_dsl_js__WEBPACK_IMPORTED_MODULE_21__.replaceInternalIds)(vm, streamingText) : streamingText : '';
     cancelCompression();
     cancelAllApprovals();
     commitLiveTrace(partial, false, busy ? msg('status-stopped') : '');
@@ -13668,7 +14211,7 @@ const createIcon = (iconSource, className) => {
     for (const button of [sidebarToggleButton, bottomToggleButton]) {
       if (button && button.parentNode) button.parentNode.removeChild(button);
     }
-    _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_16__["default"].updateButtonBarVisibility();
+    _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_19__["default"].updateButtonBarVisibility();
   };
 
   /**
@@ -16174,8 +16717,10 @@ button:hover .sa-agent-scrathon-icon {
 
 .sa-agent-diff-header {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
+  gap: 4px;
   padding: 4px 8px;
   background: rgba(0, 0, 0, 0.04);
   border-bottom: 1px solid var(--ui-black-transparent);
@@ -16216,6 +16761,114 @@ button:hover .sa-agent-scrathon-icon {
 
 .sa-agent-diff-stat-del {
   color: #cf222e;
+}
+
+.sa-agent-diff-view-toggle {
+  display: inline-flex;
+  overflow: hidden;
+  border: 1px solid var(--ui-black-transparent);
+  border-radius: 4px;
+}
+
+.sa-agent-diff-view-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-right: 1px solid var(--ui-black-transparent);
+  color: var(--text-primary);
+  background: transparent;
+  opacity: 0.55;
+  cursor: pointer;
+}
+
+.sa-agent-diff-view-icon {
+  width: 14px;
+  height: 14px;
+  filter: none;
+}
+
+.sa-agent-diff-view-button:last-child {
+  border-right: 0;
+}
+
+.sa-agent-diff-view-button:hover {
+  background: var(--ui-primary-transparent);
+  opacity: 0.85;
+}
+
+.sa-agent-diff-view-button.is-active {
+  color: var(--looks-secondary);
+  background: var(--ui-primary-transparent);
+  opacity: 1;
+}
+
+.sa-agent-blocks-view {
+  display: none;
+  box-sizing: border-box;
+  max-height: 460px;
+  padding: 8px;
+  overflow: auto;
+  background: var(--ui-white);
+}
+
+.sa-agent-blocks-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.sa-agent-blocks-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.sa-agent-blocks-label {
+  font-size: 10px;
+  font-weight: bold;
+  opacity: 0.8;
+}
+
+.sa-agent-blocks-section.is-before .sa-agent-blocks-label {
+  color: #cf222e;
+}
+
+.sa-agent-blocks-section.is-after .sa-agent-blocks-label {
+  color: #2e9e4f;
+}
+
+.sa-agent-blocks-svg {
+  max-width: 100%;
+  height: auto;
+}
+
+.sa-agent-blocks-empty,
+.sa-agent-blocks-error {
+  font-size: 11px;
+  line-height: 1.4;
+  opacity: 0.75;
+}
+
+.sa-agent-blocks-error {
+  color: #cf222e;
+  overflow-wrap: anywhere;
+}
+
+.sa-agent-blocks-fallback {
+  max-height: 220px;
+  margin: 4px 0 0;
+  padding: 8px;
+  overflow: auto;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.08);
+  font-family: 'Courier New', monospace;
+  font-size: 11px;
+  white-space: pre;
 }
 
 .sa-agent-diff-body {
@@ -17429,7 +18082,7 @@ button:hover .sa-agent-scrathon-icon {
 .sa-agent-scrathon-window ::-webkit-scrollbar-thumb:hover {
   background: rgba(128, 128, 128, 0.6);
 }
-`, "",{"version":3,"sources":["webpack://./src/addons/addons/astras-copilot/agent.css"],"names":[],"mappings":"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","sourcesContent":[".sa-agent-container {\n  display: flex;\n  flex-direction: column;\n  width: 100%;\n  height: 100%;\n  min-height: 0;\n  overflow: hidden;\n  color: var(--text-primary);\n  background: var(--ui-white);\n  box-sizing: border-box;\n}\n\n.addons-side-bar .sa-agent-container {\n  margin: 0;\n}\n\n.addons-bottom-panel .sa-agent-container {\n  width: calc(100% + 20px);\n  height: calc(100% + 20px);\n  margin: -10px;\n}\n\n.sa-agent-header {\n  position: relative;\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  flex-shrink: 0;\n  padding: 6px 8px 6px 12px;\n  border-bottom: 1px solid var(--ui-black-transparent);\n  background: var(--ui-white);\n}\n\n.sa-agent-heading {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  min-width: 0;\n  font-size: 13px;\n  font-weight: bold;\n}\n\n.sa-agent-heading-text {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.sa-agent-header-actions {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  flex-shrink: 0;\n}\n\n.sa-agent-session-menu {\n  position: static;\n}\n\n.sa-agent-session-summary {\n  list-style: none;\n  cursor: pointer;\n}\n\n.sa-agent-session-summary .sa-agent-icon {\n  width: 16px;\n  height: 16px;\n}\n\n.sa-agent-session-summary::-webkit-details-marker {\n  display: none;\n}\n\n.sa-agent-session-panel {\n  position: absolute;\n  z-index: 20;\n  top: calc(100% + 6px);\n  right: 8px;\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n  box-sizing: border-box;\n  width: 240px;\n  max-width: calc(100% - 16px);\n  max-height: min(320px, 55vh);\n  overflow: auto;\n  padding: 12px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 8px;\n  background: var(--ui-white);\n  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.15);\n}\n\n.sa-agent-session-permission {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 12px;\n  font-size: 12px;\n  cursor: pointer;\n}\n\n.sa-agent-conversation-toggle {\n  flex-shrink: 0;\n}\n\n.sa-agent-container.sa-agent-wide .sa-agent-conversation-toggle {\n  display: none;\n}\n\n.sa-agent-icon,\n.sa-agent-conversation-toggle-icon,\n.sa-agent-new-chat-button-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\n.sa-agent-icon-button:hover .sa-agent-icon,\n.sa-agent-icon-button:hover .sa-agent-conversation-toggle-icon,\n.sa-agent-icon-button:hover .sa-agent-new-chat-button-icon {\n  filter: none !important;\n}\n\n.sa-agent-content {\n  position: relative;\n  display: flex;\n  flex: 1;\n  min-height: 0;\n  overflow: hidden;\n}\n\n.sa-agent-main {\n  display: flex;\n  flex: 1;\n  flex-direction: column;\n  min-width: 0;\n  min-height: 0;\n}\n\n.sa-agent-conversation-pane {\n  display: none;\n  flex-direction: column;\n  flex-shrink: 0;\n  width: 200px;\n  min-height: 0;\n  border-right: 1px solid var(--ui-black-transparent);\n  background: var(--ui-white);\n}\n\n.sa-agent-container.sa-agent-wide .sa-agent-conversation-pane {\n  display: flex;\n}\n\n.sa-agent-container.sa-agent-narrow.sa-agent-conversation-open .sa-agent-conversation-pane {\n  display: flex;\n  position: absolute;\n  inset: 0;\n  z-index: 10;\n  width: 100%;\n  border-right: 0;\n}\n\n.sa-agent-conversation-pane-header {\n  display: flex;\n  align-items: center;\n  flex-shrink: 0;\n  padding: 8px 10px;\n  border-bottom: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-conversation-pane-title {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  font-size: 11px;\n  font-weight: bold;\n  opacity: 0.65;\n}\n\n.sa-agent-conversation-list {\n  position: relative;\n  flex: 1;\n  min-height: 0;\n  overflow-y: auto;\n  overflow-x: hidden;\n  padding: 6px;\n  display: flex;\n  flex-direction: column;\n  gap: 2px;\n}\n\n.sa-agent-conversation-item {\n  display: flex;\n  align-items: center;\n  gap: 2px;\n  min-width: 0;\n  border-radius: 4px;\n}\n\n.sa-agent-conversation-item:hover {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-conversation-item-active {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-conversation-item-confirming {\n  flex-wrap: wrap;\n}\n\n.sa-agent-delete-confirm {\n  flex: 0 0 100%;\n  box-sizing: border-box;\n  padding: 8px;\n  border-top: 1px solid var(--ui-black-transparent);\n  font-size: 11px;\n  line-height: 1.5;\n  overflow-wrap: anywhere;\n}\n\n.sa-agent-delete-actions {\n  display: flex;\n  justify-content: flex-end;\n  gap: 6px;\n  margin-top: 8px;\n}\n\n.sa-agent-delete-accept {\n  color: #d93025;\n}\n\n.sa-agent-conversation-item-title {\n  flex: 1;\n  min-width: 0;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  padding: 6px 4px 6px 8px;\n  border: 0;\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 12px;\n  text-align: left;\n}\n\n.sa-agent-conversation-item-active .sa-agent-conversation-item-title {\n  font-weight: bold;\n}\n\n.sa-agent-conversation-item-actions {\n  display: flex;\n  align-items: center;\n  flex-shrink: 0;\n  opacity: 0.65;\n}\n\n.sa-agent-conversation-item:hover .sa-agent-conversation-item-actions,\n.sa-agent-conversation-item:focus-within .sa-agent-conversation-item-actions {\n  opacity: 1;\n}\n\n.sa-agent-conversation-action {\n  box-sizing: border-box;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 22px;\n  height: 22px;\n  padding: 0;\n  border: 0;\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 12px;\n  line-height: 1;\n}\n\n.sa-agent-conversation-action:hover {\n  background: var(--ui-black-transparent);\n}\n\n.sa-agent-conversation-action-icon {\n  width: 14px;\n  height: 14px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\n.sa-agent-conversation-action:hover .sa-agent-conversation-action-icon {\n  filter: none !important;\n}\n\n.sa-agent-conversation-rename {\n  box-sizing: border-box;\n  flex: 1;\n  min-width: 0;\n  height: 24px;\n  margin: 2px 0;\n  padding: 0 6px;\n  border: 1px solid var(--looks-secondary);\n  border-radius: 4px;\n  outline: none;\n  color: var(--text-primary);\n  background: var(--ui-white);\n  font-family: inherit;\n  font-size: 12px;\n}\n\n.sa-agent-icon-button {\n  box-sizing: border-box;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 24px;\n  height: 24px;\n  padding: 0;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 14px;\n  line-height: 1;\n  transition: none;\n}\n\n.sa-agent-icon-button:hover:not(:disabled) {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-icon-button:disabled {\n  opacity: 0.35;\n  cursor: not-allowed;\n}\n\n.sa-agent-settings-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\nbutton:hover .sa-agent-settings-icon {\n  filter: none !important;\n}\n\n.sa-agent-scrathon-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\nbutton:hover .sa-agent-scrathon-icon {\n  filter: none !important;\n}\n\n.sa-agent-position-switch {\n  position: relative;\n  display: flex;\n  align-items: center;\n}\n\n.sa-agent-rotate-button {\n  box-sizing: border-box;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 24px;\n  height: 24px;\n  min-width: 24px;\n  padding: 0;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 12px;\n  line-height: 1;\n  transition: none;\n}\n\n.sa-agent-rotate-button:hover {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-rotate-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\n.sa-agent-rotate-button:hover .sa-agent-rotate-icon {\n  filter: none !important;\n}\n\n.sa-agent-position-popup {\n  position: absolute;\n  top: 100%;\n  right: 0;\n  z-index: 20;\n  display: none;\n  flex-direction: column;\n  gap: 2px;\n  min-width: 132px;\n  margin-top: 4px;\n  padding: 4px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 6px;\n  background: var(--ui-white);\n  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);\n}\n\n.sa-agent-popup-button {\n  box-sizing: border-box;\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  width: 100%;\n  padding: 6px 10px;\n  border: 0;\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 12px;\n  text-align: left;\n  transition: none;\n}\n\n.sa-agent-popup-button:hover:not(:disabled) {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-popup-button:disabled {\n  opacity: 0.35;\n  cursor: not-allowed;\n}\n\n.sa-agent-popup-button.sa-agent-position-active {\n  color: var(--looks-secondary);\n  background: var(--ui-primary-transparent);\n  font-weight: bold;\n}\n\n.sa-agent-popup-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\n.sa-agent-popup-button:hover .sa-agent-popup-icon,\n.sa-agent-popup-button.sa-agent-position-active .sa-agent-popup-icon {\n  filter: none !important;\n}\n\n.sa-agent-messages {\n  flex: 1;\n  min-height: 0;\n  overflow-y: auto;\n  overflow-x: hidden;\n  padding: 12px;\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n}\n\n.addons-bottom-panel .sa-agent-messages,\n.addons-bottom-panel .sa-agent-composer {\n  box-sizing: border-box;\n  width: 100%;\n  max-width: 960px;\n  align-self: center;\n}\n\n.sa-agent-welcome {\n  margin: auto;\n  padding: 16px;\n  max-width: 420px;\n  text-align: center;\n  color: var(--text-primary);\n}\n\n.sa-agent-welcome-title {\n  margin-bottom: 8px;\n  font-size: 16px;\n  font-weight: bold;\n}\n\n.sa-agent-welcome-text {\n  font-size: 12px;\n  line-height: 1.5;\n  opacity: 0.8;\n}\n\n.sa-agent-message {\n  display: flex;\n  flex-direction: column;\n  max-width: 100%;\n  min-width: 0;\n  flex-shrink: 0;\n  gap: 6px;\n}\n\n.sa-agent-message-user {\n  align-items: flex-end;\n}\n\n.sa-agent-message-assistant {\n  align-items: flex-start;\n}\n\n.sa-agent-message-role {\n  margin: 0 4px 4px;\n  font-size: 10px;\n  font-weight: bold;\n  opacity: 0.65;\n}\n\n.sa-agent-bubble {\n  box-sizing: border-box;\n  min-width: 0;\n  max-width: 92%;\n  padding: 8px 10px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 8px;\n  font-size: 12px;\n  line-height: 1.5;\n  overflow-wrap: anywhere;\n}\n\n.sa-agent-message-user .sa-agent-bubble {\n  color: #ffffff;\n  background: var(--looks-secondary);\n  border-color: transparent;\n  border-bottom-right-radius: 2px;\n}\n\n.sa-agent-user-actions {\n  display: flex;\n  align-items: center;\n  gap: 3px;\n  margin-top: 3px;\n  opacity: 0.5;\n  transition: opacity 0.15s ease;\n}\n\n.sa-agent-message-user:hover .sa-agent-user-actions,\n.sa-agent-user-actions:focus-within {\n  opacity: 1;\n}\n\n.sa-agent-user-action-btn {\n  box-sizing: border-box;\n  display: inline-flex;\n  align-items: center;\n  gap: 3px;\n  height: 20px;\n  padding: 0 5px;\n  border: 1px solid transparent;\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 11px;\n  line-height: 1;\n  white-space: nowrap;\n  user-select: none;\n  transition: all 0.15s ease;\n}\n\n.sa-agent-user-action-btn:hover:not(:disabled) {\n  background: var(--ui-primary-transparent);\n  border-color: var(--ui-black-transparent);\n}\n\n.sa-agent-user-action-btn:active:not(:disabled) {\n  transform: scale(0.96);\n}\n\n.sa-agent-user-action-btn:disabled {\n  opacity: 0.4;\n  cursor: not-allowed;\n}\n\n.sa-agent-user-action-icon {\n  width: 12px;\n  height: 12px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.15s ease;\n}\n\n.sa-agent-user-action-btn:hover:not(:disabled) .sa-agent-user-action-icon {\n  filter: none !important;\n}\n\n.sa-agent-message-assistant .sa-agent-bubble {\n  color: var(--text-primary);\n  background: var(--ui-primary-transparent);\n  border-bottom-left-radius: 2px;\n}\n\n.sa-agent-text {\n  white-space: pre-wrap;\n}\n\n.sa-agent-streaming-bubble {\n  white-space: normal;\n}\n\n.sa-agent-streaming-bubble::after {\n  content: none;\n}\n\n.sa-agent-streaming-bubble .sa-agent-md > :last-child::after {\n  content: '▍';\n  margin-left: 1px;\n  opacity: 0.6;\n  animation: sa-agent-blink 1s steps(2, start) infinite;\n}\n\n@keyframes sa-agent-blink {\n  to {\n    visibility: hidden;\n  }\n}\n\n.sa-agent-md {\n  font-size: 12px;\n  line-height: 1.5;\n  white-space: normal;\n}\n\n.sa-agent-md > :first-child {\n  margin-top: 0;\n}\n\n.sa-agent-md > :last-child {\n  margin-bottom: 0;\n}\n\n.sa-agent-md p {\n  margin: 0 0 8px;\n  font-size: 12px;\n  line-height: 1.5;\n}\n\n.sa-agent-md h1,\n.sa-agent-md h2,\n.sa-agent-md h3,\n.sa-agent-md h4,\n.sa-agent-md h5,\n.sa-agent-md h6 {\n  margin: 12px 0 6px;\n  font-weight: bold;\n  line-height: 1.25;\n}\n\n.sa-agent-md h1 {\n  font-size: 16px;\n}\n\n.sa-agent-md h2 {\n  font-size: 15px;\n}\n\n.sa-agent-md h3 {\n  font-size: 14px;\n}\n\n.sa-agent-md h4 {\n  font-size: 13px;\n}\n\n.sa-agent-md h5,\n.sa-agent-md h6 {\n  font-size: 12px;\n}\n\n.sa-agent-md ul,\n.sa-agent-md ol {\n  margin: 4px 0 8px;\n  padding-left: 20px;\n  font-size: 12px;\n  line-height: 1.5;\n}\n\n.sa-agent-md li {\n  margin: 3px 0;\n  font-size: 12px;\n  line-height: 1.5;\n}\n\n.sa-agent-md blockquote {\n  margin: 6px 0;\n  padding: 2px 8px;\n  border-left: 3px solid var(--ui-black-transparent);\n  font-size: 12px;\n  line-height: 1.5;\n  opacity: 0.85;\n}\n\n.sa-agent-md a {\n  color: var(--looks-secondary);\n  text-decoration: underline;\n}\n\n.sa-agent-md code {\n  padding: 1px 4px;\n  border-radius: 3px;\n  background: rgba(0, 0, 0, 0.08);\n  font-family: 'Courier New', monospace;\n  font-size: 11px;\n  line-height: 1.4;\n}\n\n.sa-agent-md pre code {\n  padding: 0;\n  background: transparent;\n  font-size: inherit;\n}\n\n.sa-agent-message-user .sa-agent-md code {\n  background: rgba(0, 0, 0, 0.18);\n}\n\n.sa-agent-message-user .sa-agent-md a {\n  color: #ffffff;\n}\n\n.sa-agent-md-rule {\n  margin: 8px 0;\n  border: 0;\n  border-top: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-code {\n  max-width: 100%;\n  margin: 6px 0;\n  padding: 8px;\n  overflow-x: auto;\n  border-radius: 4px;\n  background: rgba(0, 0, 0, 0.08);\n  font-family: 'Courier New', monospace;\n  font-size: 11px;\n  line-height: 1.5;\n  white-space: pre;\n}\n\n.sa-agent-message-user .sa-agent-code {\n  background: rgba(0, 0, 0, 0.16);\n}\n\n.sa-agent-trace {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  width: 92%;\n  max-width: 640px;\n  min-width: 0;\n  margin: 2px 0 8px;\n  font-size: 11px;\n  line-height: 1.4;\n}\n\n.sa-agent-tool-stack {\n  min-width: 0;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 7px;\n  background: var(--ui-white);\n}\n\n.sa-agent-tool-stack-multiple:not([open]) {\n  margin-bottom: 6px;\n  box-shadow:\n    0 3px 0 -1px var(--ui-white),\n    0 3px 0 var(--ui-black-transparent),\n    0 6px 0 -1px var(--ui-white),\n    0 6px 0 var(--ui-black-transparent);\n}\n\n.sa-agent-tool-stack-summary {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  padding: 7px 9px;\n  cursor: pointer;\n  list-style: none;\n}\n\n.sa-agent-tool-stack-summary::-webkit-details-marker {\n  display: none;\n}\n\n.sa-agent-tool-stack-summary::before {\n  content: '▸';\n  flex-shrink: 0;\n}\n\n.sa-agent-tool-stack[open] > .sa-agent-tool-stack-summary::before {\n  content: '▾';\n}\n\n.sa-agent-tool-stack-summary > span:first-of-type {\n  flex-shrink: 0;\n}\n\n.sa-agent-tool-stack-state {\n  min-width: 0;\n  margin-left: auto;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  opacity: 0.65;\n}\n\n.sa-agent-tool-stack-body {\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n  padding: 0 6px 6px;\n}\n\n.sa-agent-reasoning {\n  box-sizing: border-box;\n  width: 92%;\n  min-width: 0;\n  border-left: 2px solid var(--ui-black-transparent);\n  padding-left: 10px;\n  font-size: 11px;\n  line-height: 1.5;\n}\n\n.sa-agent-reasoning > summary {\n  padding: 4px 0;\n  cursor: pointer;\n  opacity: 0.75;\n}\n\n.sa-agent-reasoning-body {\n  max-height: 280px;\n  overflow: auto;\n  padding: 6px 0;\n  overflow-wrap: anywhere;\n  opacity: 0.85;\n}\n\n.sa-agent-tool-row {\n  overflow: hidden;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 6px;\n  background: rgba(0, 0, 0, 0.03);\n}\n\n.sa-agent-tool {\n  display: block;\n}\n\n.sa-agent-tool-summary {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  padding: 5px 8px;\n  cursor: pointer;\n  list-style: none;\n}\n\n.sa-agent-tool-summary::-webkit-details-marker {\n  display: none;\n}\n\n.sa-agent-tool-summary::marker {\n  content: '';\n}\n\n.sa-agent-tool-name {\n  min-width: 0;\n  overflow: hidden;\n  font-weight: bold;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.sa-agent-tool-status {\n  flex-shrink: 0;\n  opacity: 0.7;\n}\n\n.sa-agent-tool-expand,\n.sa-agent-tool-collapse {\n  flex-shrink: 0;\n  margin-left: auto;\n  opacity: 0.55;\n}\n\n.sa-agent-tool-collapse {\n  display: none;\n}\n\n.sa-agent-tool[open] .sa-agent-tool-expand {\n  display: none;\n}\n\n.sa-agent-tool[open] .sa-agent-tool-collapse {\n  display: inline;\n}\n\n.sa-agent-tool-body {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  padding: 6px 8px 8px;\n  border-top: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-tool-line {\n  overflow-wrap: anywhere;\n}\n\n.sa-agent-tool-line-label {\n  margin-right: 4px;\n  font-weight: bold;\n  opacity: 0.6;\n}\n\n.sa-agent-tool-approval {\n  display: flex;\n  flex-direction: column;\n  align-items: stretch;\n  gap: 6px;\n  padding: 6px 8px;\n  border-top: 1px solid var(--ui-black-transparent);\n  background: rgba(0, 0, 0, 0.04);\n}\n\n.sa-agent-tool-approval-controls {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 6px;\n}\n\n.sa-agent-tool-approval-hint {\n  flex: 1 1 140px;\n  min-width: 0;\n  opacity: 0.75;\n}\n\n.sa-agent-tool-approval-button {\n  flex-shrink: 0;\n  padding: 3px 8px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  background: var(--ui-white);\n  color: var(--text-primary);\n  font-size: 11px;\n  cursor: pointer;\n}\n\n.sa-agent-tool-approval-button:hover {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-tool-allow {\n  border-color: var(--looks-secondary);\n  background: var(--looks-secondary);\n  color: #ffffff;\n}\n\n.sa-agent-tool-allow:hover {\n  background: var(--looks-secondary);\n  opacity: 0.9;\n}\n\n.sa-agent-tool-allow-all {\n  border-style: dashed;\n}\n\n/* Standalone Code Edit & Side-by-Side Split Diff */\n.sa-agent-code-edit {\n  display: flex;\n  flex-direction: column;\n  width: 100%;\n  box-sizing: border-box;\n  margin: 6px 0 10px 0;\n  border: none;\n  background: transparent;\n  font-family: Consolas, Monaco, 'Courier New', monospace;\n  font-size: 11px;\n}\n\n.sa-agent-code-edit-header {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  padding: 4px 0 6px 0;\n  font-size: 11px;\n  font-weight: 700;\n  color: var(--text-primary);\n  font-family: Consolas, Monaco, 'Courier New', monospace;\n  user-select: none;\n}\n\n.sa-agent-code-edit-title {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n}\n\n.sa-agent-code-edit-label {\n  color: var(--text-primary);\n  letter-spacing: 0.5px;\n}\n\n.sa-agent-code-edit-arrow {\n  color: var(--looks-secondary, #4c97ff);\n  font-weight: bold;\n}\n\n.sa-agent-code-edit-target {\n  color: var(--looks-secondary, #4c97ff);\n}\n\n.sa-agent-code-edit-meta {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n}\n\n.sa-agent-code-edit-stats {\n  display: flex;\n  gap: 6px;\n  font-weight: bold;\n  font-size: 11px;\n}\n\n.sa-agent-code-edit-status {\n  display: inline-block;\n  padding: 1px 6px;\n  border-radius: 4px;\n  font-size: 10px;\n  font-weight: bold;\n  text-transform: capitalize;\n}\n\n.sa-agent-code-edit-status.sa-agent-status-ok {\n  background: rgba(46, 160, 67, 0.15);\n  color: #2e9e4f;\n}\n\n.sa-agent-code-edit-status.sa-agent-status-awaiting {\n  background: rgba(217, 119, 6, 0.15);\n  color: #d97706;\n}\n\n.sa-agent-code-edit-status.sa-agent-status-denied,\n.sa-agent-code-edit-status.sa-agent-status-error {\n  background: rgba(207, 34, 46, 0.15);\n  color: #cf222e;\n}\n\n.sa-agent-code-edit-content {\n  width: 100%;\n  max-height: 420px;\n  overflow-y: auto;\n  overflow-x: hidden;\n  border-radius: 4px;\n  background: transparent;\n}\n\n.sa-agent-split-table {\n  display: flex;\n  flex-direction: column;\n  width: 100%;\n  min-width: 100%;\n}\n\n.sa-agent-split-row {\n  display: flex;\n  align-items: stretch;\n  width: 100%;\n  min-height: 20px;\n  line-height: 20px;\n  font-family: Consolas, Monaco, 'Courier New', monospace;\n  font-size: 11px;\n  border-radius: 2px;\n}\n\n.sa-agent-split-row:hover {\n  background-color: rgba(0, 0, 0, 0.03);\n}\n\n.sa-agent-split-left {\n  flex: 1;\n  min-width: 0;\n  box-sizing: border-box;\n  display: flex;\n  align-items: flex-start;\n  padding: 0 4px 0 0;\n  border-radius: 2px 0 0 2px;\n}\n\n.sa-agent-split-divider {\n  width: 16px;\n  min-width: 16px;\n  flex-shrink: 0;\n  text-align: center;\n  user-select: none;\n  color: var(--text-primary);\n  opacity: 0.35;\n  font-weight: 300;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n}\n\n.sa-agent-split-right {\n  flex: 1;\n  min-width: 0;\n  box-sizing: border-box;\n  display: flex;\n  align-items: flex-start;\n  padding: 0 0 0 4px;\n  border-radius: 0 2px 2px 0;\n}\n\n.sa-agent-split-mark {\n  width: 14px;\n  min-width: 14px;\n  flex-shrink: 0;\n  text-align: center;\n  user-select: none;\n  font-weight: bold;\n}\n\n.sa-agent-split-mark.is-add {\n  color: #2e9e4f;\n}\n\n.sa-agent-split-mark.is-mod {\n  color: #0969da;\n}\n\n.sa-agent-split-mark.is-del {\n  color: #cf222e;\n}\n\n.sa-agent-split-lineno {\n  width: 26px;\n  min-width: 26px;\n  flex-shrink: 0;\n  text-align: right;\n  padding-right: 6px;\n  user-select: none;\n  color: var(--text-primary);\n  opacity: 0.4;\n  font-size: 10px;\n}\n\n/* Wrap long lines inside each column so the center divider, row backgrounds\n   and line numbers stay aligned even in a narrow chat panel. */\n.sa-agent-split-text {\n  flex: 1;\n  min-width: 0;\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n  tab-size: 4;\n  color: var(--text-primary);\n}\n\n.sa-agent-split-left.is-del {\n  background-color: rgba(248, 81, 73, 0.15);\n}\n\n.sa-agent-split-left.is-del .sa-agent-split-lineno {\n  color: #cf222e;\n  opacity: 0.8;\n}\n\n.sa-agent-split-right.is-add {\n  background-color: rgba(46, 160, 67, 0.15);\n}\n\n.sa-agent-split-right.is-mod {\n  background-color: rgba(9, 105, 218, 0.12);\n}\n\n.sa-agent-split-hunk-header {\n  padding: 2px 4px;\n  color: var(--text-primary);\n  opacity: 0.55;\n  font-size: 10px;\n  user-select: none;\n  margin: 2px 0;\n}\n\n.sa-agent-code-edit-script-title {\n  padding: 4px 0 2px 0;\n  font-weight: 600;\n  font-size: 10px;\n  color: var(--text-primary);\n  opacity: 0.75;\n}\n\n.sa-agent-code-edit-approval {\n  margin-top: 6px;\n  padding: 6px 0;\n}\n\n.sa-agent-code-edit-empty {\n  padding: 6px 0;\n  opacity: 0.5;\n  font-style: italic;\n  font-size: 11px;\n}\n\n.sa-agent-code-edit-error {\n  margin-top: 4px;\n  padding: 4px 6px;\n  border-radius: 4px;\n  background: rgba(207, 34, 46, 0.1);\n  color: #cf222e;\n  font-size: 11px;\n}\n\n/* Diff Review Card */\n.sa-agent-diff-card {\n  display: flex;\n  flex-direction: column;\n  width: 100%;\n  box-sizing: border-box;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 6px;\n  overflow: hidden;\n  background: var(--ui-white);\n  font-family: Consolas, Monaco, 'Courier New', monospace;\n  font-size: 11px;\n}\n\n.sa-agent-diff-header {\n  display: flex;\n  justify-content: space-between;\n  align-items: center;\n  padding: 4px 8px;\n  background: rgba(0, 0, 0, 0.04);\n  border-bottom: 1px solid var(--ui-black-transparent);\n  font-size: 11px;\n  font-weight: 600;\n}\n\n.sa-agent-diff-title {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n}\n\n.sa-agent-diff-target-badge {\n  display: inline-block;\n  padding: 1px 6px;\n  border-radius: 4px;\n  background: var(--ui-primary-transparent);\n  color: var(--looks-secondary);\n  font-size: 10px;\n  font-weight: bold;\n}\n\n.sa-agent-diff-header-text {\n  color: var(--text-primary);\n}\n\n.sa-agent-diff-stats {\n  display: flex;\n  gap: 6px;\n  font-weight: bold;\n  font-size: 11px;\n}\n\n.sa-agent-diff-stat-add {\n  color: #2e9e4f;\n}\n\n.sa-agent-diff-stat-del {\n  color: #cf222e;\n}\n\n.sa-agent-diff-body {\n  max-height: 220px;\n  overflow-y: auto;\n  overflow-x: auto;\n  background: var(--ui-white);\n}\n\n.sa-agent-diff-script {\n  border-bottom: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-diff-script:last-child {\n  border-bottom: none;\n}\n\n.sa-agent-diff-script-header {\n  display: flex;\n  justify-content: space-between;\n  align-items: center;\n  padding: 3px 8px;\n  background: rgba(0, 0, 0, 0.02);\n  border-bottom: 1px solid rgba(0, 0, 0, 0.03);\n  font-weight: 600;\n  font-size: 11px;\n  color: var(--text-primary);\n}\n\n.sa-agent-diff-script-badge {\n  font-size: 9px;\n  padding: 1px 4px;\n  border-radius: 3px;\n  font-weight: bold;\n}\n\n.sa-agent-diff-script-badge.is-new {\n  background: rgba(46, 160, 67, 0.18);\n  color: #2e9e4f;\n}\n\n.sa-agent-diff-script-badge.is-delete {\n  background: rgba(207, 34, 46, 0.18);\n  color: #cf222e;\n}\n\n.sa-agent-diff-script-badge.is-modified {\n  background: rgba(9, 105, 218, 0.18);\n  color: #0969da;\n}\n\n.sa-agent-diff-lines {\n  display: flex;\n  flex-direction: column;\n}\n\n.sa-agent-diff-hunk-header {\n  padding: 2px 8px;\n  background: rgba(9, 105, 218, 0.08);\n  color: var(--text-primary);\n  opacity: 0.65;\n  font-size: 10px;\n  border-top: 1px solid rgba(0, 0, 0, 0.04);\n  border-bottom: 1px solid rgba(0, 0, 0, 0.04);\n}\n\n.sa-agent-diff-line {\n  display: flex;\n  align-items: baseline;\n  min-height: 18px;\n  line-height: 18px;\n  white-space: pre;\n}\n\n.sa-agent-diff-line-add {\n  background-color: rgba(46, 160, 67, 0.15);\n}\n\n.sa-agent-diff-line-del {\n  background-color: rgba(248, 81, 73, 0.15);\n}\n\n.sa-agent-diff-line-same {\n  background-color: transparent;\n  opacity: 0.85;\n}\n\n.sa-agent-diff-lineno {\n  width: 26px;\n  min-width: 26px;\n  text-align: right;\n  padding-right: 6px;\n  user-select: none;\n  color: var(--text-primary);\n  opacity: 0.35;\n  font-size: 10px;\n}\n\n.sa-agent-diff-prefix {\n  width: 14px;\n  min-width: 14px;\n  text-align: center;\n  user-select: none;\n  font-weight: bold;\n}\n\n.sa-agent-diff-line-add .sa-agent-diff-prefix {\n  color: #2e9e4f;\n}\n\n.sa-agent-diff-line-del .sa-agent-diff-prefix {\n  color: #cf222e;\n}\n\n.sa-agent-diff-text {\n  flex: 1;\n  padding-right: 8px;\n  tab-size: 4;\n  color: var(--text-primary);\n}\n\n.sa-agent-diff-empty {\n  padding: 8px;\n  text-align: center;\n  opacity: 0.6;\n  font-style: italic;\n  color: var(--text-primary);\n}\n\n.sa-agent-trace-dot {\n  width: 6px;\n  height: 6px;\n  flex-shrink: 0;\n  border-radius: 50%;\n  background: var(--ui-black-transparent);\n}\n\n.sa-agent-trace-ok .sa-agent-trace-dot {\n  background: #2e9e4f;\n}\n\n.sa-agent-trace-error .sa-agent-trace-dot,\n.sa-agent-trace-denied .sa-agent-trace-dot {\n  background: #d93025;\n}\n\n.sa-agent-trace-pending .sa-agent-trace-dot,\n.sa-agent-trace-awaiting .sa-agent-trace-dot {\n  background: var(--looks-secondary);\n  animation: sa-agent-pulse 1s ease-in-out infinite;\n}\n\n.sa-agent-tool-write {\n  border-left: 2px solid var(--looks-secondary);\n}\n\n.sa-agent-session-write span {\n  font-weight: bold;\n}\n\n@keyframes sa-agent-pulse {\n  0%,\n  100% {\n    opacity: 0.25;\n  }\n  50% {\n    opacity: 1;\n  }\n}\n\n.sa-agent-trace-pre {\n  max-height: 160px;\n  margin: 4px 0 0;\n  padding: 6px;\n  overflow: auto;\n  border-radius: 4px;\n  background: rgba(0, 0, 0, 0.06);\n  font-family: 'Courier New', monospace;\n  font-size: 10px;\n  line-height: 1.4;\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n}\n\n.sa-agent-status {\n  flex-shrink: 0;\n  font-size: 11px;\n  line-height: 1.4;\n  color: var(--text-primary);\n  opacity: 0.75;\n  overflow-wrap: anywhere;\n}\n\n.sa-agent-status.sa-agent-status-error {\n  color: #d93025;\n  opacity: 1;\n}\n\n.sa-agent-context-bar {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  flex-shrink: 0;\n  flex-wrap: wrap;\n  font-size: 10px;\n  color: var(--text-primary);\n}\n\n.sa-agent-context-text {\n  flex: 1 1 100%;\n  min-width: 0;\n  line-height: 1.5;\n  overflow-wrap: anywhere;\n  opacity: 0.75;\n}\n\n.sa-agent-compress-button {\n  min-height: 20px;\n  padding: 0 6px;\n  font-size: 10px;\n  flex-shrink: 0;\n}\n\n.sa-agent-composer {\n  flex-shrink: 0;\n  padding: 8px 10px 10px;\n  border-top: 1px solid var(--ui-black-transparent);\n  background: var(--ui-white);\n}\n\n.sa-agent-composer-card {\n  display: flex;\n  flex-direction: column;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 6px;\n  background: var(--ui-white);\n  padding: 5px 6px 4px;\n  box-sizing: border-box;\n  transition:\n    border-color 0.15s ease,\n    box-shadow 0.15s ease;\n}\n\n.sa-agent-composer-card:focus-within {\n  border-color: var(--looks-secondary);\n  box-shadow: 0 0 0 1px var(--looks-secondary);\n}\n\n.sa-agent-input {\n  width: 100%;\n  min-width: 0;\n  height: 20px;\n  min-height: 20px;\n  max-height: 160px;\n  padding: 0 4px;\n  overflow-y: hidden;\n  resize: none;\n  border: 0;\n  outline: none;\n  color: var(--text-primary);\n  background: transparent;\n  box-sizing: border-box;\n  font-family: inherit;\n  font-size: 12px;\n  line-height: 20px;\n  vertical-align: middle;\n}\n\n.sa-agent-input::placeholder {\n  color: var(--text-primary);\n  opacity: 0.45;\n  line-height: 20px;\n}\n\n.sa-agent-composer-toolbar {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding-top: 4px;\n  margin-top: 4px;\n  border-top: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-composer-toolbar-left {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  min-width: 0;\n  flex: 1;\n}\n\n.sa-agent-composer-toolbar-right {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  flex-shrink: 0;\n}\n\n.sa-agent-mode-button {\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  height: 24px;\n  padding: 0 7px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 11px;\n  font-weight: 500;\n  white-space: nowrap;\n  user-select: none;\n  transition: all 0.15s ease;\n}\n\n.sa-agent-mode-icon {\n  width: 13px;\n  height: 13px;\n  flex-shrink: 0;\n  transition: filter 0.15s ease;\n}\n\n.sa-agent-mode-button:hover {\n  background: var(--ui-primary-transparent);\n  border-color: var(--looks-secondary);\n}\n\n.sa-agent-mode-button:active {\n  transform: scale(0.96);\n}\n\n.sa-agent-mode-button.sa-agent-mode-build {\n  color: #ffffff;\n  border-color: var(--looks-secondary);\n  background: var(--looks-secondary);\n  font-weight: 600;\n}\n\n.sa-agent-mode-button.sa-agent-mode-build .sa-agent-mode-icon {\n  filter: brightness(0) invert(1) !important;\n}\n\n.sa-agent-mode-button.sa-agent-mode-build:hover {\n  filter: brightness(1.08);\n}\n\n.sa-agent-mode-button.sa-agent-mode-plan {\n  color: var(--text-primary);\n  opacity: 0.85;\n}\n\n.sa-agent-mode-button.sa-agent-mode-plan .sa-agent-mode-icon {\n  filter: grayscale(100%);\n}\n\n.sa-agent-mode-button.sa-agent-mode-plan:hover .sa-agent-mode-icon {\n  filter: none !important;\n}\n\n.sa-agent-model-select-wrapper {\n  position: relative;\n  display: inline-flex;\n  align-items: center;\n  flex: 0 1 auto;\n  min-width: 0;\n  max-width: none;\n}\n\n.sa-agent-model-select {\n  height: 24px;\n  width: auto;\n  min-width: 0;\n  max-width: none;\n  padding: 0 18px 0 7px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  outline: none;\n  color: var(--text-primary);\n  background-color: var(--ui-white);\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 11px;\n  font-weight: 500;\n  white-space: nowrap;\n  appearance: none;\n  -webkit-appearance: none;\n  transition:\n    border-color 0.15s ease,\n    background-color 0.15s ease;\n}\n\n.sa-agent-model-select:hover {\n  border-color: var(--looks-secondary);\n  background-color: var(--ui-primary-transparent);\n}\n\n.sa-agent-model-select:focus {\n  border-color: var(--looks-secondary);\n  box-shadow: 0 0 0 1px var(--looks-secondary);\n}\n\n/* 显式定义下拉展开选项的文字颜色与背景，杜绝因系统深浅色差异导致白底浅灰字或可读性差的问题 */\n.sa-agent-model-select option {\n  color: var(--text-primary) !important;\n  background-color: var(--ui-white) !important;\n  font-size: 12px;\n  font-weight: normal;\n  padding: 4px 8px;\n}\n\n.sa-agent-model-select option:checked {\n  color: var(--looks-secondary) !important;\n  background-color: var(--ui-primary-transparent) !important;\n  font-weight: 600;\n}\n\n.sa-agent-model-select-wrapper::after {\n  content: '';\n  position: absolute;\n  right: 6px;\n  pointer-events: none;\n  width: 0;\n  height: 0;\n  border-left: 3.5px solid transparent;\n  border-right: 3.5px solid transparent;\n  border-top: 4px solid var(--text-primary);\n  opacity: 0.6;\n  transition: opacity 0.15s ease;\n}\n\n.sa-agent-model-select-wrapper:hover::after {\n  opacity: 0.9;\n}\n\n.sa-agent-button {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: 4px;\n  height: 24px;\n  min-height: 24px;\n  padding: 0 10px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 12px;\n  font-weight: 600;\n  white-space: nowrap;\n  transition:\n    opacity 0.15s ease,\n    background 0.15s ease,\n    transform 0.1s ease;\n}\n\n.sa-agent-button:disabled {\n  opacity: 0.45;\n  cursor: not-allowed;\n}\n\n.sa-agent-button:active:not(:disabled) {\n  transform: scale(0.96);\n}\n\n.sa-agent-button-primary {\n  color: #ffffff;\n  background: var(--looks-secondary);\n  border-color: transparent;\n}\n\n.sa-agent-button-primary:hover:not(:disabled) {\n  filter: brightness(1.08);\n  opacity: 0.95;\n}\n\n.sa-agent-button-secondary {\n  color: var(--text-primary);\n  background: transparent;\n}\n\n.sa-agent-button-secondary:hover:not(:disabled) {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-stop-button {\n  color: #d93025;\n  border-color: rgba(217, 48, 37, 0.3);\n}\n\n.sa-agent-stop-button:hover:not(:disabled) {\n  background: rgba(217, 48, 37, 0.08);\n}\n\n.sa-agent-message-meta {\n  display: flex;\n  align-items: center;\n  gap: 5px;\n  margin-top: 4px;\n  font-size: 10px;\n  color: var(--text-primary);\n  opacity: 0.65;\n}\n\n.sa-agent-meta-badge {\n  display: inline-flex;\n  align-items: center;\n  gap: 3px;\n  padding: 1px 5px;\n  border-radius: 3px;\n  background: var(--ui-black-transparent);\n  font-size: 10px;\n  line-height: 1.3;\n}\n\n.sa-agent-meta-icon {\n  width: 11px;\n  height: 11px;\n  flex-shrink: 0;\n}\n\n.sa-agent-meta-mode-build {\n  color: var(--looks-secondary);\n  background: var(--ui-primary-transparent);\n  font-weight: 600;\n}\n\n.sa-agent-meta-mode-build .sa-agent-meta-icon {\n  filter: none !important;\n}\n\n.sa-agent-meta-mode-plan {\n  color: var(--text-primary);\n  background: var(--ui-black-transparent);\n}\n\n.sa-agent-meta-mode-plan .sa-agent-meta-icon {\n  filter: grayscale(100%);\n}\n\n.addons-side-bar .sa-agent-header {\n  padding: 6px 8px;\n}\n\n.addons-side-bar .sa-agent-heading {\n  font-size: 12px;\n}\n\n.addons-side-bar .sa-agent-messages {\n  padding: 8px;\n}\n\n.addons-side-bar .sa-agent-composer {\n  padding: 6px 6px 8px;\n}\n\n.addons-side-bar .sa-agent-message-role {\n  display: none;\n}\n\n.addons-side-bar .sa-agent-bubble {\n  max-width: 100%;\n}\n\n.addons-side-bar .sa-agent-button {\n  min-height: 24px;\n  padding: 0 7px;\n}\n\n.addons-side-bar .sa-agent-input {\n  height: 20px;\n  min-height: 20px;\n  max-height: 120px;\n  padding: 0 4px;\n  font-size: 12px;\n  line-height: 20px;\n}\n\n.sa-agent-toggle-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n}\n\n.sa-agent-toggle-label {\n  font-size: 12px;\n  color: var(--text-primary-transparent);\n}\n\n.addons-bottom-panel-button-bar .sa-agent-toggle-button {\n  box-sizing: border-box;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  gap: 6px;\n  height: 24px;\n  min-height: 24px;\n  margin: 0;\n  padding: 0 12px;\n  border: 0;\n  border-top: 2px solid transparent;\n  border-right: 1px solid var(--ui-black-transparent);\n  border-bottom: 0;\n  border-left: 2px solid transparent;\n  border-radius: 0;\n  color: var(--text-primary-transparent);\n  background: var(--ui-white);\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 12px;\n  font-weight: normal;\n  line-height: 1;\n  white-space: nowrap;\n  transition: none;\n}\n\n.addons-bottom-panel-button-bar .sa-agent-toggle-button:hover {\n  background: var(--ui-primary);\n}\n\n.addons-bottom-panel-button-bar .sa-agent-toggle-button.sa-agent-toggle-active {\n  color: var(--looks-secondary) !important;\n  background: var(--ui-white) !important;\n  border-bottom: 2px solid var(--looks-secondary) !important;\n  font-weight: bold !important;\n}\n\n.addons-bottom-panel-button-bar .sa-agent-toggle-button.sa-agent-toggle-active:hover {\n  background: var(--ui-white) !important;\n}\n\n.addons-bottom-panel-button-bar .sa-agent-toggle-button.sa-agent-toggle-active .sa-agent-toggle-label {\n  color: var(--looks-secondary) !important;\n  font-weight: bold !important;\n}\n\n.addons-bottom-panel-button-bar .sa-agent-toggle-button .sa-agent-toggle-icon {\n  width: 16px !important;\n  height: 16px !important;\n  margin: 0 !important;\n  filter: grayscale(100%) !important;\n  transition: filter 0.2s ease !important;\n}\n\n/* 仅在激活状态下图标恢复主题色，hover 状态保持灰度 */\n.addons-bottom-panel-button-bar .sa-agent-toggle-button.sa-agent-toggle-active .sa-agent-toggle-icon {\n  filter: none !important;\n}\n\n/* VSCode 布局下的侧边栏按钮样式 - 严格对齐 SPA、AddToBar 与 Terminal 规范 */\n.sa-agent-toggle-tab.vscode-tab,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab {\n  box-sizing: border-box;\n  display: flex;\n  flex-direction: column;\n  align-items: center;\n  justify-content: center;\n  width: 40px;\n  height: 40px !important;\n  min-width: 40px;\n  min-height: 40px !important;\n  flex-grow: 0;\n  flex-shrink: 0;\n  padding: 5px 0 !important;\n  margin: 0 !important;\n  border: 0 !important;\n  border-radius: 0 !important;\n  color: inherit;\n  background-color: transparent !important;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 0;\n  line-height: 0;\n  outline: none;\n  appearance: none;\n  position: relative;\n  transition: none;\n}\n\n.sa-agent-toggle-tab.vscode-tab:hover,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab:hover {\n  border-color: transparent !important;\n}\n\n/* VSCode 侧边栏按钮图标 - 默认未激活状态为 100% 灰度 */\n.sa-agent-toggle-tab.vscode-tab .sa-agent-toggle-icon,\n.sa-agent-toggle-tab.vscode-tab img,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab .sa-agent-toggle-icon,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab img {\n  width: 22px;\n  height: auto;\n  margin: 0 !important;\n  filter: grayscale(100%);\n  -webkit-filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\n/* VSCode 侧边栏按钮 hover 状态：规范只提升亮度（brightness(150%)），保持灰度，不包含饱和度 */\n.sa-agent-toggle-tab.vscode-tab:not(.sa-agent-toggle-active):not(.is-selected):hover .sa-agent-toggle-icon,\n.sa-agent-toggle-tab.vscode-tab:not(.sa-agent-toggle-active):not(.is-selected):hover img,\n[class*='tabs'][class*='vscodeList']\n  .sa-agent-toggle-tab.vscode-tab:not(.sa-agent-toggle-active):not(.is-selected):hover\n  .sa-agent-toggle-icon,\n[class*='tabs'][class*='vscodeList']\n  .sa-agent-toggle-tab.vscode-tab:not(.sa-agent-toggle-active):not(.is-selected):hover\n  img {\n  filter: brightness(150%) grayscale(100%) !important;\n  -webkit-filter: brightness(150%) grayscale(100%) !important;\n}\n\n.sa-agent-toggle-tab.vscode-tab:focus-visible,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab:focus-visible {\n  outline: 2px solid var(--looks-secondary);\n  outline-offset: -2px;\n}\n\n/* VSCode 布局下按钮激活/选中状态：背景变白，左侧呈现主题强调色指示条 */\n.sa-agent-toggle-tab.vscode-tab.sa-agent-toggle-active,\n.sa-agent-toggle-tab.vscode-tab.is-selected,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab.sa-agent-toggle-active,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab.is-selected {\n  background-color: var(--ui-white) !important;\n  box-shadow: inset 3px 0px 0px 0px var(--looks-secondary) !important;\n}\n\n/* 激活状态下图标恢复主题色（移除灰度，展现饱和度） */\n.sa-agent-toggle-tab.vscode-tab.sa-agent-toggle-active .sa-agent-toggle-icon,\n.sa-agent-toggle-tab.vscode-tab.sa-agent-toggle-active img,\n.sa-agent-toggle-tab.vscode-tab.is-selected .sa-agent-toggle-icon,\n.sa-agent-toggle-tab.vscode-tab.is-selected img,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab.sa-agent-toggle-active .sa-agent-toggle-icon,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab.sa-agent-toggle-active img,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab.is-selected .sa-agent-toggle-icon,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab.is-selected img {\n  filter: grayscale(0%) !important;\n  -webkit-filter: grayscale(0%) !important;\n}\n\n.sa-agent-settings-panel {\n  display: none;\n  flex: 1;\n  flex-direction: column;\n  min-height: 0;\n  overflow-y: auto;\n  box-sizing: border-box;\n  padding: 10px 12px 12px;\n  color: var(--text-primary);\n  background: var(--ui-white);\n}\n\n.sa-agent-settings-header {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  flex-shrink: 0;\n  padding-bottom: 8px;\n  margin-bottom: 12px;\n  border-bottom: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-settings-back {\n  box-sizing: border-box;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 24px;\n  height: 24px;\n  min-width: 24px;\n  padding: 0;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  transition: all 0.15s ease;\n}\n\n.sa-agent-settings-back:hover {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-settings-back:active {\n  transform: scale(0.95);\n}\n\n.sa-agent-settings-back-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\n.sa-agent-settings-back:hover .sa-agent-settings-back-icon {\n  filter: none !important;\n}\n\n.sa-agent-settings-title {\n  font-size: 13px;\n  font-weight: bold;\n}\n\n.addons-bottom-panel .sa-agent-settings-panel {\n  width: 100%;\n  max-width: 960px;\n  align-self: center;\n}\n\n.addons-side-bar .sa-agent-settings-panel {\n  padding: 8px;\n}\n\n.sa-agent-settings {\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n}\n\n.sa-agent-settings-field {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n}\n\n.sa-agent-settings-field-toggle {\n  flex-direction: row;\n  align-items: center;\n  justify-content: space-between;\n  gap: 12px;\n  cursor: pointer;\n}\n\n.sa-agent-settings-label {\n  font-size: 12px;\n  font-weight: bold;\n  color: var(--text-primary);\n}\n\n.sa-agent-settings-input {\n  box-sizing: border-box;\n  width: 100%;\n  min-height: 32px;\n  padding: 6px 8px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  outline: none;\n  color: var(--text-primary);\n  background: var(--ui-white);\n  font-family: inherit;\n  font-size: 12px;\n  transition: none;\n}\n\n.sa-agent-settings-input:focus {\n  border-color: var(--looks-secondary);\n}\n\n.sa-agent-settings-checkbox {\n  flex-shrink: 0;\n  width: 16px;\n  height: 16px;\n  margin: 2px 0;\n  align-self: flex-start;\n  cursor: pointer;\n}\n\n.sa-agent-settings-textarea {\n  min-height: 100px;\n  resize: vertical;\n  font-family: 'Courier New', monospace;\n}\n\n.sa-agent-settings-select {\n  height: auto;\n  min-height: 28px;\n  padding: 4px 6px;\n  cursor: pointer;\n}\n\n.sa-agent-settings-note {\n  font-size: 11px;\n  line-height: 1.4;\n  opacity: 0.7;\n}\n\n.sa-agent-settings-hint {\n  font-size: 11px;\n  line-height: 1.4;\n  opacity: 0.7;\n  overflow-wrap: anywhere;\n}\n\n.sa-agent-settings-request-json {\n  box-sizing: border-box;\n  max-height: 260px;\n  margin: 0;\n  padding: 8px;\n  overflow: auto;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  background: rgba(0, 0, 0, 0.08);\n  color: var(--text-primary);\n  font-family: 'Courier New', monospace;\n  font-size: 11px;\n  line-height: 1.5;\n  white-space: pre;\n}\n\n.sa-agent-settings-error {\n  color: #d93025;\n  font-size: 12px;\n}\n\n.sa-agent-settings-buttons {\n  display: flex;\n  justify-content: flex-end;\n  gap: 8px;\n  padding-top: 4px;\n}\n\n/* 内部滚动条统一规范：细长矩形（无圆角，现代 IDE 极简风格） */\n.sa-agent-container *::-webkit-scrollbar,\n.sa-agent-messages::-webkit-scrollbar,\n.sa-agent-settings-panel::-webkit-scrollbar,\n.sa-agent-conversation-list::-webkit-scrollbar,\n.sa-agent-session-panel::-webkit-scrollbar {\n  width: 4px !important;\n  height: 4px !important;\n}\n\n.sa-agent-container *::-webkit-scrollbar-track,\n.sa-agent-messages::-webkit-scrollbar-track,\n.sa-agent-settings-panel::-webkit-scrollbar-track,\n.sa-agent-conversation-list::-webkit-scrollbar-track,\n.sa-agent-session-panel::-webkit-scrollbar-track {\n  background: transparent !important;\n}\n\n.sa-agent-container *::-webkit-scrollbar-thumb,\n.sa-agent-messages::-webkit-scrollbar-thumb,\n.sa-agent-settings-panel::-webkit-scrollbar-thumb,\n.sa-agent-conversation-list::-webkit-scrollbar-thumb,\n.sa-agent-session-panel::-webkit-scrollbar-thumb {\n  border-radius: 0 !important;\n  background: rgba(128, 128, 128, 0.35) !important;\n  transition: background 0.15s ease;\n}\n\n.sa-agent-container *::-webkit-scrollbar-thumb:hover,\n.sa-agent-messages::-webkit-scrollbar-thumb:hover,\n.sa-agent-settings-panel::-webkit-scrollbar-thumb:hover,\n.sa-agent-conversation-list::-webkit-scrollbar-thumb:hover,\n.sa-agent-session-panel::-webkit-scrollbar-thumb:hover {\n  background: rgba(128, 128, 128, 0.6) !important;\n}\n\n.sa-agent-container *::-webkit-scrollbar-corner {\n  background: transparent !important;\n}\n\n.sa-agent-container,\n.sa-agent-container * {\n  scrollbar-width: thin;\n  scrollbar-color: rgba(128, 128, 128, 0.35) transparent;\n}\n\n.sa-agent-md-table-wrap {\n  max-width: 100%;\n  margin: 8px 0;\n  overflow-x: auto;\n  -webkit-overflow-scrolling: touch;\n}\n\n.sa-agent-md-table {\n  width: max-content;\n  min-width: 100%;\n  border-collapse: collapse;\n  font-size: 12px;\n  line-height: 1.5;\n}\n\n.sa-agent-md-table th,\n.sa-agent-md-table td {\n  padding: 4px 8px;\n  border: 1px solid var(--ui-black-transparent);\n  text-align: left;\n  vertical-align: top;\n}\n\n.sa-agent-md-table th {\n  font-weight: bold;\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-md-table tr:nth-child(even) td {\n  background: rgba(0, 0, 0, 0.04);\n}\n\n.sa-agent-md-table pre,\n.sa-agent-md-table code {\n  white-space: pre-wrap;\n}\n\n.sa-agent-md-task {\n  width: 14px;\n  height: 14px;\n  margin: 0 6px 0 0;\n  vertical-align: middle;\n  cursor: default;\n  accent-color: var(--looks-secondary);\n}\n\n.sa-agent-md-image {\n  display: inline-block;\n  padding: 1px 6px;\n  border: 1px dashed var(--ui-black-transparent);\n  border-radius: 3px;\n  font-size: 12px;\n  opacity: 0.85;\n}\n\n/* Scrathon converter & debug window (standalone, draggable) */\n.sa-agent-scrathon-window {\n  position: fixed;\n  top: 90px;\n  left: 90px;\n  display: none;\n  flex-direction: column;\n  width: 560px;\n  height: 480px;\n  min-width: 360px;\n  min-height: 280px;\n  box-sizing: border-box;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 8px;\n  background: var(--ui-white);\n  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);\n  color: var(--text-primary);\n  z-index: 1000;\n  overflow: hidden;\n  resize: both;\n}\n\n.sa-agent-scrathon-header {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-shrink: 0;\n  padding: 8px 12px;\n  border-bottom: 1px solid var(--ui-black-transparent);\n  background: var(--ui-primary-transparent);\n  cursor: move;\n  user-select: none;\n}\n\n.sa-agent-scrathon-title {\n  font-size: 13px;\n  font-weight: bold;\n}\n\n.sa-agent-scrathon-close {\n  border: none;\n  background: none;\n  color: inherit;\n  font-size: 20px;\n  line-height: 1;\n  padding: 0 4px;\n  cursor: pointer;\n}\n\n.sa-agent-scrathon-body {\n  display: flex;\n  flex: 1;\n  flex-direction: column;\n  gap: 8px;\n  min-height: 0;\n  padding: 10px;\n}\n\n.sa-agent-scrathon-toolbar {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  flex-shrink: 0;\n  flex-wrap: wrap;\n}\n\n.sa-agent-scrathon-target-group {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  min-width: 180px;\n}\n\n.sa-agent-scrathon-label {\n  font-size: 12px;\n  font-weight: bold;\n  white-space: nowrap;\n}\n\n.sa-agent-scrathon-select {\n  flex: 1;\n  min-height: 28px;\n  padding: 4px 6px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  background: var(--ui-white);\n  color: var(--text-primary);\n  font-size: 12px;\n}\n\n.sa-agent-scrathon-buttons {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  flex-shrink: 0;\n  flex-wrap: wrap;\n}\n\n.sa-agent-scrathon-editor-header {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  padding: 2px 2px;\n  font-size: 11px;\n}\n\n.sa-agent-scrathon-panel-actions {\n  display: flex;\n  align-items: center;\n  gap: 4px;\n}\n\n.sa-agent-scrathon-panel-btn {\n  border: 1px solid var(--ui-black-transparent);\n  background: var(--ui-white);\n  border-radius: 4px;\n  font-size: 11px;\n  padding: 2px 6px;\n  cursor: pointer;\n  color: var(--text-primary);\n  line-height: 1.2;\n}\n\n.sa-agent-scrathon-panel-btn:hover {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-scrathon-code {\n  flex: 1;\n  min-height: 0;\n  box-sizing: border-box;\n  width: 100%;\n  padding: 8px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  outline: none;\n  resize: none;\n  background: var(--ui-white);\n  color: var(--text-primary);\n  font-family: 'Courier New', monospace;\n  font-size: 12px;\n  line-height: 1.5;\n  white-space: pre;\n  overflow: auto;\n  tab-size: 4;\n}\n\n.sa-agent-scrathon-code:focus {\n  border-color: var(--looks-secondary);\n}\n\n.sa-agent-scrathon-status {\n  flex-shrink: 0;\n  max-height: 90px;\n  margin: 0;\n  padding: 4px 6px;\n  border-radius: 4px;\n  background: rgba(0, 0, 0, 0.03);\n  overflow: auto;\n  font-family: 'Courier New', monospace;\n  font-size: 11px;\n  line-height: 1.4;\n  white-space: pre-wrap;\n  color: var(--text-primary);\n}\n\n.sa-agent-scrathon-status-error {\n  color: #d93025;\n  background: rgba(217, 48, 37, 0.08);\n}\n\n.sa-agent-scrathon-status-success {\n  color: #0d8050;\n  background: rgba(13, 128, 80, 0.08);\n}\n\n.sa-agent-scrathon-window ::-webkit-scrollbar {\n  width: 8px;\n  height: 8px;\n}\n\n.sa-agent-scrathon-window ::-webkit-scrollbar-thumb {\n  border-radius: 0;\n  background: rgba(128, 128, 128, 0.35);\n}\n\n.sa-agent-scrathon-window ::-webkit-scrollbar-thumb:hover {\n  background: rgba(128, 128, 128, 0.6);\n}\n"],"sourceRoot":""}]);
+`, "",{"version":3,"sources":["webpack://./src/addons/addons/astras-copilot/agent.css"],"names":[],"mappings":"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","sourcesContent":[".sa-agent-container {\n  display: flex;\n  flex-direction: column;\n  width: 100%;\n  height: 100%;\n  min-height: 0;\n  overflow: hidden;\n  color: var(--text-primary);\n  background: var(--ui-white);\n  box-sizing: border-box;\n}\n\n.addons-side-bar .sa-agent-container {\n  margin: 0;\n}\n\n.addons-bottom-panel .sa-agent-container {\n  width: calc(100% + 20px);\n  height: calc(100% + 20px);\n  margin: -10px;\n}\n\n.sa-agent-header {\n  position: relative;\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  flex-shrink: 0;\n  padding: 6px 8px 6px 12px;\n  border-bottom: 1px solid var(--ui-black-transparent);\n  background: var(--ui-white);\n}\n\n.sa-agent-heading {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  min-width: 0;\n  font-size: 13px;\n  font-weight: bold;\n}\n\n.sa-agent-heading-text {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.sa-agent-header-actions {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  flex-shrink: 0;\n}\n\n.sa-agent-session-menu {\n  position: static;\n}\n\n.sa-agent-session-summary {\n  list-style: none;\n  cursor: pointer;\n}\n\n.sa-agent-session-summary .sa-agent-icon {\n  width: 16px;\n  height: 16px;\n}\n\n.sa-agent-session-summary::-webkit-details-marker {\n  display: none;\n}\n\n.sa-agent-session-panel {\n  position: absolute;\n  z-index: 20;\n  top: calc(100% + 6px);\n  right: 8px;\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n  box-sizing: border-box;\n  width: 240px;\n  max-width: calc(100% - 16px);\n  max-height: min(320px, 55vh);\n  overflow: auto;\n  padding: 12px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 8px;\n  background: var(--ui-white);\n  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.15);\n}\n\n.sa-agent-session-permission {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 12px;\n  font-size: 12px;\n  cursor: pointer;\n}\n\n.sa-agent-conversation-toggle {\n  flex-shrink: 0;\n}\n\n.sa-agent-container.sa-agent-wide .sa-agent-conversation-toggle {\n  display: none;\n}\n\n.sa-agent-icon,\n.sa-agent-conversation-toggle-icon,\n.sa-agent-new-chat-button-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\n.sa-agent-icon-button:hover .sa-agent-icon,\n.sa-agent-icon-button:hover .sa-agent-conversation-toggle-icon,\n.sa-agent-icon-button:hover .sa-agent-new-chat-button-icon {\n  filter: none !important;\n}\n\n.sa-agent-content {\n  position: relative;\n  display: flex;\n  flex: 1;\n  min-height: 0;\n  overflow: hidden;\n}\n\n.sa-agent-main {\n  display: flex;\n  flex: 1;\n  flex-direction: column;\n  min-width: 0;\n  min-height: 0;\n}\n\n.sa-agent-conversation-pane {\n  display: none;\n  flex-direction: column;\n  flex-shrink: 0;\n  width: 200px;\n  min-height: 0;\n  border-right: 1px solid var(--ui-black-transparent);\n  background: var(--ui-white);\n}\n\n.sa-agent-container.sa-agent-wide .sa-agent-conversation-pane {\n  display: flex;\n}\n\n.sa-agent-container.sa-agent-narrow.sa-agent-conversation-open .sa-agent-conversation-pane {\n  display: flex;\n  position: absolute;\n  inset: 0;\n  z-index: 10;\n  width: 100%;\n  border-right: 0;\n}\n\n.sa-agent-conversation-pane-header {\n  display: flex;\n  align-items: center;\n  flex-shrink: 0;\n  padding: 8px 10px;\n  border-bottom: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-conversation-pane-title {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  font-size: 11px;\n  font-weight: bold;\n  opacity: 0.65;\n}\n\n.sa-agent-conversation-list {\n  position: relative;\n  flex: 1;\n  min-height: 0;\n  overflow-y: auto;\n  overflow-x: hidden;\n  padding: 6px;\n  display: flex;\n  flex-direction: column;\n  gap: 2px;\n}\n\n.sa-agent-conversation-item {\n  display: flex;\n  align-items: center;\n  gap: 2px;\n  min-width: 0;\n  border-radius: 4px;\n}\n\n.sa-agent-conversation-item:hover {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-conversation-item-active {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-conversation-item-confirming {\n  flex-wrap: wrap;\n}\n\n.sa-agent-delete-confirm {\n  flex: 0 0 100%;\n  box-sizing: border-box;\n  padding: 8px;\n  border-top: 1px solid var(--ui-black-transparent);\n  font-size: 11px;\n  line-height: 1.5;\n  overflow-wrap: anywhere;\n}\n\n.sa-agent-delete-actions {\n  display: flex;\n  justify-content: flex-end;\n  gap: 6px;\n  margin-top: 8px;\n}\n\n.sa-agent-delete-accept {\n  color: #d93025;\n}\n\n.sa-agent-conversation-item-title {\n  flex: 1;\n  min-width: 0;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  padding: 6px 4px 6px 8px;\n  border: 0;\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 12px;\n  text-align: left;\n}\n\n.sa-agent-conversation-item-active .sa-agent-conversation-item-title {\n  font-weight: bold;\n}\n\n.sa-agent-conversation-item-actions {\n  display: flex;\n  align-items: center;\n  flex-shrink: 0;\n  opacity: 0.65;\n}\n\n.sa-agent-conversation-item:hover .sa-agent-conversation-item-actions,\n.sa-agent-conversation-item:focus-within .sa-agent-conversation-item-actions {\n  opacity: 1;\n}\n\n.sa-agent-conversation-action {\n  box-sizing: border-box;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 22px;\n  height: 22px;\n  padding: 0;\n  border: 0;\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 12px;\n  line-height: 1;\n}\n\n.sa-agent-conversation-action:hover {\n  background: var(--ui-black-transparent);\n}\n\n.sa-agent-conversation-action-icon {\n  width: 14px;\n  height: 14px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\n.sa-agent-conversation-action:hover .sa-agent-conversation-action-icon {\n  filter: none !important;\n}\n\n.sa-agent-conversation-rename {\n  box-sizing: border-box;\n  flex: 1;\n  min-width: 0;\n  height: 24px;\n  margin: 2px 0;\n  padding: 0 6px;\n  border: 1px solid var(--looks-secondary);\n  border-radius: 4px;\n  outline: none;\n  color: var(--text-primary);\n  background: var(--ui-white);\n  font-family: inherit;\n  font-size: 12px;\n}\n\n.sa-agent-icon-button {\n  box-sizing: border-box;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 24px;\n  height: 24px;\n  padding: 0;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 14px;\n  line-height: 1;\n  transition: none;\n}\n\n.sa-agent-icon-button:hover:not(:disabled) {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-icon-button:disabled {\n  opacity: 0.35;\n  cursor: not-allowed;\n}\n\n.sa-agent-settings-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\nbutton:hover .sa-agent-settings-icon {\n  filter: none !important;\n}\n\n.sa-agent-scrathon-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\nbutton:hover .sa-agent-scrathon-icon {\n  filter: none !important;\n}\n\n.sa-agent-position-switch {\n  position: relative;\n  display: flex;\n  align-items: center;\n}\n\n.sa-agent-rotate-button {\n  box-sizing: border-box;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 24px;\n  height: 24px;\n  min-width: 24px;\n  padding: 0;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 12px;\n  line-height: 1;\n  transition: none;\n}\n\n.sa-agent-rotate-button:hover {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-rotate-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\n.sa-agent-rotate-button:hover .sa-agent-rotate-icon {\n  filter: none !important;\n}\n\n.sa-agent-position-popup {\n  position: absolute;\n  top: 100%;\n  right: 0;\n  z-index: 20;\n  display: none;\n  flex-direction: column;\n  gap: 2px;\n  min-width: 132px;\n  margin-top: 4px;\n  padding: 4px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 6px;\n  background: var(--ui-white);\n  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);\n}\n\n.sa-agent-popup-button {\n  box-sizing: border-box;\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  width: 100%;\n  padding: 6px 10px;\n  border: 0;\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 12px;\n  text-align: left;\n  transition: none;\n}\n\n.sa-agent-popup-button:hover:not(:disabled) {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-popup-button:disabled {\n  opacity: 0.35;\n  cursor: not-allowed;\n}\n\n.sa-agent-popup-button.sa-agent-position-active {\n  color: var(--looks-secondary);\n  background: var(--ui-primary-transparent);\n  font-weight: bold;\n}\n\n.sa-agent-popup-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\n.sa-agent-popup-button:hover .sa-agent-popup-icon,\n.sa-agent-popup-button.sa-agent-position-active .sa-agent-popup-icon {\n  filter: none !important;\n}\n\n.sa-agent-messages {\n  flex: 1;\n  min-height: 0;\n  overflow-y: auto;\n  overflow-x: hidden;\n  padding: 12px;\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n}\n\n.addons-bottom-panel .sa-agent-messages,\n.addons-bottom-panel .sa-agent-composer {\n  box-sizing: border-box;\n  width: 100%;\n  max-width: 960px;\n  align-self: center;\n}\n\n.sa-agent-welcome {\n  margin: auto;\n  padding: 16px;\n  max-width: 420px;\n  text-align: center;\n  color: var(--text-primary);\n}\n\n.sa-agent-welcome-title {\n  margin-bottom: 8px;\n  font-size: 16px;\n  font-weight: bold;\n}\n\n.sa-agent-welcome-text {\n  font-size: 12px;\n  line-height: 1.5;\n  opacity: 0.8;\n}\n\n.sa-agent-message {\n  display: flex;\n  flex-direction: column;\n  max-width: 100%;\n  min-width: 0;\n  flex-shrink: 0;\n  gap: 6px;\n}\n\n.sa-agent-message-user {\n  align-items: flex-end;\n}\n\n.sa-agent-message-assistant {\n  align-items: flex-start;\n}\n\n.sa-agent-message-role {\n  margin: 0 4px 4px;\n  font-size: 10px;\n  font-weight: bold;\n  opacity: 0.65;\n}\n\n.sa-agent-bubble {\n  box-sizing: border-box;\n  min-width: 0;\n  max-width: 92%;\n  padding: 8px 10px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 8px;\n  font-size: 12px;\n  line-height: 1.5;\n  overflow-wrap: anywhere;\n}\n\n.sa-agent-message-user .sa-agent-bubble {\n  color: #ffffff;\n  background: var(--looks-secondary);\n  border-color: transparent;\n  border-bottom-right-radius: 2px;\n}\n\n.sa-agent-user-actions {\n  display: flex;\n  align-items: center;\n  gap: 3px;\n  margin-top: 3px;\n  opacity: 0.5;\n  transition: opacity 0.15s ease;\n}\n\n.sa-agent-message-user:hover .sa-agent-user-actions,\n.sa-agent-user-actions:focus-within {\n  opacity: 1;\n}\n\n.sa-agent-user-action-btn {\n  box-sizing: border-box;\n  display: inline-flex;\n  align-items: center;\n  gap: 3px;\n  height: 20px;\n  padding: 0 5px;\n  border: 1px solid transparent;\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 11px;\n  line-height: 1;\n  white-space: nowrap;\n  user-select: none;\n  transition: all 0.15s ease;\n}\n\n.sa-agent-user-action-btn:hover:not(:disabled) {\n  background: var(--ui-primary-transparent);\n  border-color: var(--ui-black-transparent);\n}\n\n.sa-agent-user-action-btn:active:not(:disabled) {\n  transform: scale(0.96);\n}\n\n.sa-agent-user-action-btn:disabled {\n  opacity: 0.4;\n  cursor: not-allowed;\n}\n\n.sa-agent-user-action-icon {\n  width: 12px;\n  height: 12px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.15s ease;\n}\n\n.sa-agent-user-action-btn:hover:not(:disabled) .sa-agent-user-action-icon {\n  filter: none !important;\n}\n\n.sa-agent-message-assistant .sa-agent-bubble {\n  color: var(--text-primary);\n  background: var(--ui-primary-transparent);\n  border-bottom-left-radius: 2px;\n}\n\n.sa-agent-text {\n  white-space: pre-wrap;\n}\n\n.sa-agent-streaming-bubble {\n  white-space: normal;\n}\n\n.sa-agent-streaming-bubble::after {\n  content: none;\n}\n\n.sa-agent-streaming-bubble .sa-agent-md > :last-child::after {\n  content: '▍';\n  margin-left: 1px;\n  opacity: 0.6;\n  animation: sa-agent-blink 1s steps(2, start) infinite;\n}\n\n@keyframes sa-agent-blink {\n  to {\n    visibility: hidden;\n  }\n}\n\n.sa-agent-md {\n  font-size: 12px;\n  line-height: 1.5;\n  white-space: normal;\n}\n\n.sa-agent-md > :first-child {\n  margin-top: 0;\n}\n\n.sa-agent-md > :last-child {\n  margin-bottom: 0;\n}\n\n.sa-agent-md p {\n  margin: 0 0 8px;\n  font-size: 12px;\n  line-height: 1.5;\n}\n\n.sa-agent-md h1,\n.sa-agent-md h2,\n.sa-agent-md h3,\n.sa-agent-md h4,\n.sa-agent-md h5,\n.sa-agent-md h6 {\n  margin: 12px 0 6px;\n  font-weight: bold;\n  line-height: 1.25;\n}\n\n.sa-agent-md h1 {\n  font-size: 16px;\n}\n\n.sa-agent-md h2 {\n  font-size: 15px;\n}\n\n.sa-agent-md h3 {\n  font-size: 14px;\n}\n\n.sa-agent-md h4 {\n  font-size: 13px;\n}\n\n.sa-agent-md h5,\n.sa-agent-md h6 {\n  font-size: 12px;\n}\n\n.sa-agent-md ul,\n.sa-agent-md ol {\n  margin: 4px 0 8px;\n  padding-left: 20px;\n  font-size: 12px;\n  line-height: 1.5;\n}\n\n.sa-agent-md li {\n  margin: 3px 0;\n  font-size: 12px;\n  line-height: 1.5;\n}\n\n.sa-agent-md blockquote {\n  margin: 6px 0;\n  padding: 2px 8px;\n  border-left: 3px solid var(--ui-black-transparent);\n  font-size: 12px;\n  line-height: 1.5;\n  opacity: 0.85;\n}\n\n.sa-agent-md a {\n  color: var(--looks-secondary);\n  text-decoration: underline;\n}\n\n.sa-agent-md code {\n  padding: 1px 4px;\n  border-radius: 3px;\n  background: rgba(0, 0, 0, 0.08);\n  font-family: 'Courier New', monospace;\n  font-size: 11px;\n  line-height: 1.4;\n}\n\n.sa-agent-md pre code {\n  padding: 0;\n  background: transparent;\n  font-size: inherit;\n}\n\n.sa-agent-message-user .sa-agent-md code {\n  background: rgba(0, 0, 0, 0.18);\n}\n\n.sa-agent-message-user .sa-agent-md a {\n  color: #ffffff;\n}\n\n.sa-agent-md-rule {\n  margin: 8px 0;\n  border: 0;\n  border-top: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-code {\n  max-width: 100%;\n  margin: 6px 0;\n  padding: 8px;\n  overflow-x: auto;\n  border-radius: 4px;\n  background: rgba(0, 0, 0, 0.08);\n  font-family: 'Courier New', monospace;\n  font-size: 11px;\n  line-height: 1.5;\n  white-space: pre;\n}\n\n.sa-agent-message-user .sa-agent-code {\n  background: rgba(0, 0, 0, 0.16);\n}\n\n.sa-agent-trace {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  width: 92%;\n  max-width: 640px;\n  min-width: 0;\n  margin: 2px 0 8px;\n  font-size: 11px;\n  line-height: 1.4;\n}\n\n.sa-agent-tool-stack {\n  min-width: 0;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 7px;\n  background: var(--ui-white);\n}\n\n.sa-agent-tool-stack-multiple:not([open]) {\n  margin-bottom: 6px;\n  box-shadow:\n    0 3px 0 -1px var(--ui-white),\n    0 3px 0 var(--ui-black-transparent),\n    0 6px 0 -1px var(--ui-white),\n    0 6px 0 var(--ui-black-transparent);\n}\n\n.sa-agent-tool-stack-summary {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  padding: 7px 9px;\n  cursor: pointer;\n  list-style: none;\n}\n\n.sa-agent-tool-stack-summary::-webkit-details-marker {\n  display: none;\n}\n\n.sa-agent-tool-stack-summary::before {\n  content: '▸';\n  flex-shrink: 0;\n}\n\n.sa-agent-tool-stack[open] > .sa-agent-tool-stack-summary::before {\n  content: '▾';\n}\n\n.sa-agent-tool-stack-summary > span:first-of-type {\n  flex-shrink: 0;\n}\n\n.sa-agent-tool-stack-state {\n  min-width: 0;\n  margin-left: auto;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  opacity: 0.65;\n}\n\n.sa-agent-tool-stack-body {\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n  padding: 0 6px 6px;\n}\n\n.sa-agent-reasoning {\n  box-sizing: border-box;\n  width: 92%;\n  min-width: 0;\n  border-left: 2px solid var(--ui-black-transparent);\n  padding-left: 10px;\n  font-size: 11px;\n  line-height: 1.5;\n}\n\n.sa-agent-reasoning > summary {\n  padding: 4px 0;\n  cursor: pointer;\n  opacity: 0.75;\n}\n\n.sa-agent-reasoning-body {\n  max-height: 280px;\n  overflow: auto;\n  padding: 6px 0;\n  overflow-wrap: anywhere;\n  opacity: 0.85;\n}\n\n.sa-agent-tool-row {\n  overflow: hidden;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 6px;\n  background: rgba(0, 0, 0, 0.03);\n}\n\n.sa-agent-tool {\n  display: block;\n}\n\n.sa-agent-tool-summary {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  padding: 5px 8px;\n  cursor: pointer;\n  list-style: none;\n}\n\n.sa-agent-tool-summary::-webkit-details-marker {\n  display: none;\n}\n\n.sa-agent-tool-summary::marker {\n  content: '';\n}\n\n.sa-agent-tool-name {\n  min-width: 0;\n  overflow: hidden;\n  font-weight: bold;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.sa-agent-tool-status {\n  flex-shrink: 0;\n  opacity: 0.7;\n}\n\n.sa-agent-tool-expand,\n.sa-agent-tool-collapse {\n  flex-shrink: 0;\n  margin-left: auto;\n  opacity: 0.55;\n}\n\n.sa-agent-tool-collapse {\n  display: none;\n}\n\n.sa-agent-tool[open] .sa-agent-tool-expand {\n  display: none;\n}\n\n.sa-agent-tool[open] .sa-agent-tool-collapse {\n  display: inline;\n}\n\n.sa-agent-tool-body {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  padding: 6px 8px 8px;\n  border-top: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-tool-line {\n  overflow-wrap: anywhere;\n}\n\n.sa-agent-tool-line-label {\n  margin-right: 4px;\n  font-weight: bold;\n  opacity: 0.6;\n}\n\n.sa-agent-tool-approval {\n  display: flex;\n  flex-direction: column;\n  align-items: stretch;\n  gap: 6px;\n  padding: 6px 8px;\n  border-top: 1px solid var(--ui-black-transparent);\n  background: rgba(0, 0, 0, 0.04);\n}\n\n.sa-agent-tool-approval-controls {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 6px;\n}\n\n.sa-agent-tool-approval-hint {\n  flex: 1 1 140px;\n  min-width: 0;\n  opacity: 0.75;\n}\n\n.sa-agent-tool-approval-button {\n  flex-shrink: 0;\n  padding: 3px 8px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  background: var(--ui-white);\n  color: var(--text-primary);\n  font-size: 11px;\n  cursor: pointer;\n}\n\n.sa-agent-tool-approval-button:hover {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-tool-allow {\n  border-color: var(--looks-secondary);\n  background: var(--looks-secondary);\n  color: #ffffff;\n}\n\n.sa-agent-tool-allow:hover {\n  background: var(--looks-secondary);\n  opacity: 0.9;\n}\n\n.sa-agent-tool-allow-all {\n  border-style: dashed;\n}\n\n/* Standalone Code Edit & Side-by-Side Split Diff */\n.sa-agent-code-edit {\n  display: flex;\n  flex-direction: column;\n  width: 100%;\n  box-sizing: border-box;\n  margin: 6px 0 10px 0;\n  border: none;\n  background: transparent;\n  font-family: Consolas, Monaco, 'Courier New', monospace;\n  font-size: 11px;\n}\n\n.sa-agent-code-edit-header {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  padding: 4px 0 6px 0;\n  font-size: 11px;\n  font-weight: 700;\n  color: var(--text-primary);\n  font-family: Consolas, Monaco, 'Courier New', monospace;\n  user-select: none;\n}\n\n.sa-agent-code-edit-title {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n}\n\n.sa-agent-code-edit-label {\n  color: var(--text-primary);\n  letter-spacing: 0.5px;\n}\n\n.sa-agent-code-edit-arrow {\n  color: var(--looks-secondary, #4c97ff);\n  font-weight: bold;\n}\n\n.sa-agent-code-edit-target {\n  color: var(--looks-secondary, #4c97ff);\n}\n\n.sa-agent-code-edit-meta {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n}\n\n.sa-agent-code-edit-stats {\n  display: flex;\n  gap: 6px;\n  font-weight: bold;\n  font-size: 11px;\n}\n\n.sa-agent-code-edit-status {\n  display: inline-block;\n  padding: 1px 6px;\n  border-radius: 4px;\n  font-size: 10px;\n  font-weight: bold;\n  text-transform: capitalize;\n}\n\n.sa-agent-code-edit-status.sa-agent-status-ok {\n  background: rgba(46, 160, 67, 0.15);\n  color: #2e9e4f;\n}\n\n.sa-agent-code-edit-status.sa-agent-status-awaiting {\n  background: rgba(217, 119, 6, 0.15);\n  color: #d97706;\n}\n\n.sa-agent-code-edit-status.sa-agent-status-denied,\n.sa-agent-code-edit-status.sa-agent-status-error {\n  background: rgba(207, 34, 46, 0.15);\n  color: #cf222e;\n}\n\n.sa-agent-code-edit-content {\n  width: 100%;\n  max-height: 420px;\n  overflow-y: auto;\n  overflow-x: hidden;\n  border-radius: 4px;\n  background: transparent;\n}\n\n.sa-agent-split-table {\n  display: flex;\n  flex-direction: column;\n  width: 100%;\n  min-width: 100%;\n}\n\n.sa-agent-split-row {\n  display: flex;\n  align-items: stretch;\n  width: 100%;\n  min-height: 20px;\n  line-height: 20px;\n  font-family: Consolas, Monaco, 'Courier New', monospace;\n  font-size: 11px;\n  border-radius: 2px;\n}\n\n.sa-agent-split-row:hover {\n  background-color: rgba(0, 0, 0, 0.03);\n}\n\n.sa-agent-split-left {\n  flex: 1;\n  min-width: 0;\n  box-sizing: border-box;\n  display: flex;\n  align-items: flex-start;\n  padding: 0 4px 0 0;\n  border-radius: 2px 0 0 2px;\n}\n\n.sa-agent-split-divider {\n  width: 16px;\n  min-width: 16px;\n  flex-shrink: 0;\n  text-align: center;\n  user-select: none;\n  color: var(--text-primary);\n  opacity: 0.35;\n  font-weight: 300;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n}\n\n.sa-agent-split-right {\n  flex: 1;\n  min-width: 0;\n  box-sizing: border-box;\n  display: flex;\n  align-items: flex-start;\n  padding: 0 0 0 4px;\n  border-radius: 0 2px 2px 0;\n}\n\n.sa-agent-split-mark {\n  width: 14px;\n  min-width: 14px;\n  flex-shrink: 0;\n  text-align: center;\n  user-select: none;\n  font-weight: bold;\n}\n\n.sa-agent-split-mark.is-add {\n  color: #2e9e4f;\n}\n\n.sa-agent-split-mark.is-mod {\n  color: #0969da;\n}\n\n.sa-agent-split-mark.is-del {\n  color: #cf222e;\n}\n\n.sa-agent-split-lineno {\n  width: 26px;\n  min-width: 26px;\n  flex-shrink: 0;\n  text-align: right;\n  padding-right: 6px;\n  user-select: none;\n  color: var(--text-primary);\n  opacity: 0.4;\n  font-size: 10px;\n}\n\n/* Wrap long lines inside each column so the center divider, row backgrounds\n   and line numbers stay aligned even in a narrow chat panel. */\n.sa-agent-split-text {\n  flex: 1;\n  min-width: 0;\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n  tab-size: 4;\n  color: var(--text-primary);\n}\n\n.sa-agent-split-left.is-del {\n  background-color: rgba(248, 81, 73, 0.15);\n}\n\n.sa-agent-split-left.is-del .sa-agent-split-lineno {\n  color: #cf222e;\n  opacity: 0.8;\n}\n\n.sa-agent-split-right.is-add {\n  background-color: rgba(46, 160, 67, 0.15);\n}\n\n.sa-agent-split-right.is-mod {\n  background-color: rgba(9, 105, 218, 0.12);\n}\n\n.sa-agent-split-hunk-header {\n  padding: 2px 4px;\n  color: var(--text-primary);\n  opacity: 0.55;\n  font-size: 10px;\n  user-select: none;\n  margin: 2px 0;\n}\n\n.sa-agent-code-edit-script-title {\n  padding: 4px 0 2px 0;\n  font-weight: 600;\n  font-size: 10px;\n  color: var(--text-primary);\n  opacity: 0.75;\n}\n\n.sa-agent-code-edit-approval {\n  margin-top: 6px;\n  padding: 6px 0;\n}\n\n.sa-agent-code-edit-empty {\n  padding: 6px 0;\n  opacity: 0.5;\n  font-style: italic;\n  font-size: 11px;\n}\n\n.sa-agent-code-edit-error {\n  margin-top: 4px;\n  padding: 4px 6px;\n  border-radius: 4px;\n  background: rgba(207, 34, 46, 0.1);\n  color: #cf222e;\n  font-size: 11px;\n}\n\n/* Diff Review Card */\n.sa-agent-diff-card {\n  display: flex;\n  flex-direction: column;\n  width: 100%;\n  box-sizing: border-box;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 6px;\n  overflow: hidden;\n  background: var(--ui-white);\n  font-family: Consolas, Monaco, 'Courier New', monospace;\n  font-size: 11px;\n}\n\n.sa-agent-diff-header {\n  display: flex;\n  flex-wrap: wrap;\n  justify-content: space-between;\n  align-items: center;\n  gap: 4px;\n  padding: 4px 8px;\n  background: rgba(0, 0, 0, 0.04);\n  border-bottom: 1px solid var(--ui-black-transparent);\n  font-size: 11px;\n  font-weight: 600;\n}\n\n.sa-agent-diff-title {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n}\n\n.sa-agent-diff-target-badge {\n  display: inline-block;\n  padding: 1px 6px;\n  border-radius: 4px;\n  background: var(--ui-primary-transparent);\n  color: var(--looks-secondary);\n  font-size: 10px;\n  font-weight: bold;\n}\n\n.sa-agent-diff-header-text {\n  color: var(--text-primary);\n}\n\n.sa-agent-diff-stats {\n  display: flex;\n  gap: 6px;\n  font-weight: bold;\n  font-size: 11px;\n}\n\n.sa-agent-diff-stat-add {\n  color: #2e9e4f;\n}\n\n.sa-agent-diff-stat-del {\n  color: #cf222e;\n}\n\n.sa-agent-diff-view-toggle {\n  display: inline-flex;\n  overflow: hidden;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n}\n\n.sa-agent-diff-view-button {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 24px;\n  height: 22px;\n  padding: 0;\n  border: 0;\n  border-right: 1px solid var(--ui-black-transparent);\n  color: var(--text-primary);\n  background: transparent;\n  opacity: 0.55;\n  cursor: pointer;\n}\n\n.sa-agent-diff-view-icon {\n  width: 14px;\n  height: 14px;\n  filter: none;\n}\n\n.sa-agent-diff-view-button:last-child {\n  border-right: 0;\n}\n\n.sa-agent-diff-view-button:hover {\n  background: var(--ui-primary-transparent);\n  opacity: 0.85;\n}\n\n.sa-agent-diff-view-button.is-active {\n  color: var(--looks-secondary);\n  background: var(--ui-primary-transparent);\n  opacity: 1;\n}\n\n.sa-agent-blocks-view {\n  display: none;\n  box-sizing: border-box;\n  max-height: 460px;\n  padding: 8px;\n  overflow: auto;\n  background: var(--ui-white);\n}\n\n.sa-agent-blocks-grid {\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n}\n\n.sa-agent-blocks-section {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  min-width: 0;\n}\n\n.sa-agent-blocks-label {\n  font-size: 10px;\n  font-weight: bold;\n  opacity: 0.8;\n}\n\n.sa-agent-blocks-section.is-before .sa-agent-blocks-label {\n  color: #cf222e;\n}\n\n.sa-agent-blocks-section.is-after .sa-agent-blocks-label {\n  color: #2e9e4f;\n}\n\n.sa-agent-blocks-svg {\n  max-width: 100%;\n  height: auto;\n}\n\n.sa-agent-blocks-empty,\n.sa-agent-blocks-error {\n  font-size: 11px;\n  line-height: 1.4;\n  opacity: 0.75;\n}\n\n.sa-agent-blocks-error {\n  color: #cf222e;\n  overflow-wrap: anywhere;\n}\n\n.sa-agent-blocks-fallback {\n  max-height: 220px;\n  margin: 4px 0 0;\n  padding: 8px;\n  overflow: auto;\n  border-radius: 4px;\n  background: rgba(0, 0, 0, 0.08);\n  font-family: 'Courier New', monospace;\n  font-size: 11px;\n  white-space: pre;\n}\n\n.sa-agent-diff-body {\n  max-height: 220px;\n  overflow-y: auto;\n  overflow-x: auto;\n  background: var(--ui-white);\n}\n\n.sa-agent-diff-script {\n  border-bottom: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-diff-script:last-child {\n  border-bottom: none;\n}\n\n.sa-agent-diff-script-header {\n  display: flex;\n  justify-content: space-between;\n  align-items: center;\n  padding: 3px 8px;\n  background: rgba(0, 0, 0, 0.02);\n  border-bottom: 1px solid rgba(0, 0, 0, 0.03);\n  font-weight: 600;\n  font-size: 11px;\n  color: var(--text-primary);\n}\n\n.sa-agent-diff-script-badge {\n  font-size: 9px;\n  padding: 1px 4px;\n  border-radius: 3px;\n  font-weight: bold;\n}\n\n.sa-agent-diff-script-badge.is-new {\n  background: rgba(46, 160, 67, 0.18);\n  color: #2e9e4f;\n}\n\n.sa-agent-diff-script-badge.is-delete {\n  background: rgba(207, 34, 46, 0.18);\n  color: #cf222e;\n}\n\n.sa-agent-diff-script-badge.is-modified {\n  background: rgba(9, 105, 218, 0.18);\n  color: #0969da;\n}\n\n.sa-agent-diff-lines {\n  display: flex;\n  flex-direction: column;\n}\n\n.sa-agent-diff-hunk-header {\n  padding: 2px 8px;\n  background: rgba(9, 105, 218, 0.08);\n  color: var(--text-primary);\n  opacity: 0.65;\n  font-size: 10px;\n  border-top: 1px solid rgba(0, 0, 0, 0.04);\n  border-bottom: 1px solid rgba(0, 0, 0, 0.04);\n}\n\n.sa-agent-diff-line {\n  display: flex;\n  align-items: baseline;\n  min-height: 18px;\n  line-height: 18px;\n  white-space: pre;\n}\n\n.sa-agent-diff-line-add {\n  background-color: rgba(46, 160, 67, 0.15);\n}\n\n.sa-agent-diff-line-del {\n  background-color: rgba(248, 81, 73, 0.15);\n}\n\n.sa-agent-diff-line-same {\n  background-color: transparent;\n  opacity: 0.85;\n}\n\n.sa-agent-diff-lineno {\n  width: 26px;\n  min-width: 26px;\n  text-align: right;\n  padding-right: 6px;\n  user-select: none;\n  color: var(--text-primary);\n  opacity: 0.35;\n  font-size: 10px;\n}\n\n.sa-agent-diff-prefix {\n  width: 14px;\n  min-width: 14px;\n  text-align: center;\n  user-select: none;\n  font-weight: bold;\n}\n\n.sa-agent-diff-line-add .sa-agent-diff-prefix {\n  color: #2e9e4f;\n}\n\n.sa-agent-diff-line-del .sa-agent-diff-prefix {\n  color: #cf222e;\n}\n\n.sa-agent-diff-text {\n  flex: 1;\n  padding-right: 8px;\n  tab-size: 4;\n  color: var(--text-primary);\n}\n\n.sa-agent-diff-empty {\n  padding: 8px;\n  text-align: center;\n  opacity: 0.6;\n  font-style: italic;\n  color: var(--text-primary);\n}\n\n.sa-agent-trace-dot {\n  width: 6px;\n  height: 6px;\n  flex-shrink: 0;\n  border-radius: 50%;\n  background: var(--ui-black-transparent);\n}\n\n.sa-agent-trace-ok .sa-agent-trace-dot {\n  background: #2e9e4f;\n}\n\n.sa-agent-trace-error .sa-agent-trace-dot,\n.sa-agent-trace-denied .sa-agent-trace-dot {\n  background: #d93025;\n}\n\n.sa-agent-trace-pending .sa-agent-trace-dot,\n.sa-agent-trace-awaiting .sa-agent-trace-dot {\n  background: var(--looks-secondary);\n  animation: sa-agent-pulse 1s ease-in-out infinite;\n}\n\n.sa-agent-tool-write {\n  border-left: 2px solid var(--looks-secondary);\n}\n\n.sa-agent-session-write span {\n  font-weight: bold;\n}\n\n@keyframes sa-agent-pulse {\n  0%,\n  100% {\n    opacity: 0.25;\n  }\n  50% {\n    opacity: 1;\n  }\n}\n\n.sa-agent-trace-pre {\n  max-height: 160px;\n  margin: 4px 0 0;\n  padding: 6px;\n  overflow: auto;\n  border-radius: 4px;\n  background: rgba(0, 0, 0, 0.06);\n  font-family: 'Courier New', monospace;\n  font-size: 10px;\n  line-height: 1.4;\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n}\n\n.sa-agent-status {\n  flex-shrink: 0;\n  font-size: 11px;\n  line-height: 1.4;\n  color: var(--text-primary);\n  opacity: 0.75;\n  overflow-wrap: anywhere;\n}\n\n.sa-agent-status.sa-agent-status-error {\n  color: #d93025;\n  opacity: 1;\n}\n\n.sa-agent-context-bar {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  flex-shrink: 0;\n  flex-wrap: wrap;\n  font-size: 10px;\n  color: var(--text-primary);\n}\n\n.sa-agent-context-text {\n  flex: 1 1 100%;\n  min-width: 0;\n  line-height: 1.5;\n  overflow-wrap: anywhere;\n  opacity: 0.75;\n}\n\n.sa-agent-compress-button {\n  min-height: 20px;\n  padding: 0 6px;\n  font-size: 10px;\n  flex-shrink: 0;\n}\n\n.sa-agent-composer {\n  flex-shrink: 0;\n  padding: 8px 10px 10px;\n  border-top: 1px solid var(--ui-black-transparent);\n  background: var(--ui-white);\n}\n\n.sa-agent-composer-card {\n  display: flex;\n  flex-direction: column;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 6px;\n  background: var(--ui-white);\n  padding: 5px 6px 4px;\n  box-sizing: border-box;\n  transition:\n    border-color 0.15s ease,\n    box-shadow 0.15s ease;\n}\n\n.sa-agent-composer-card:focus-within {\n  border-color: var(--looks-secondary);\n  box-shadow: 0 0 0 1px var(--looks-secondary);\n}\n\n.sa-agent-input {\n  width: 100%;\n  min-width: 0;\n  height: 20px;\n  min-height: 20px;\n  max-height: 160px;\n  padding: 0 4px;\n  overflow-y: hidden;\n  resize: none;\n  border: 0;\n  outline: none;\n  color: var(--text-primary);\n  background: transparent;\n  box-sizing: border-box;\n  font-family: inherit;\n  font-size: 12px;\n  line-height: 20px;\n  vertical-align: middle;\n}\n\n.sa-agent-input::placeholder {\n  color: var(--text-primary);\n  opacity: 0.45;\n  line-height: 20px;\n}\n\n.sa-agent-composer-toolbar {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding-top: 4px;\n  margin-top: 4px;\n  border-top: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-composer-toolbar-left {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  min-width: 0;\n  flex: 1;\n}\n\n.sa-agent-composer-toolbar-right {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  flex-shrink: 0;\n}\n\n.sa-agent-mode-button {\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  height: 24px;\n  padding: 0 7px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 11px;\n  font-weight: 500;\n  white-space: nowrap;\n  user-select: none;\n  transition: all 0.15s ease;\n}\n\n.sa-agent-mode-icon {\n  width: 13px;\n  height: 13px;\n  flex-shrink: 0;\n  transition: filter 0.15s ease;\n}\n\n.sa-agent-mode-button:hover {\n  background: var(--ui-primary-transparent);\n  border-color: var(--looks-secondary);\n}\n\n.sa-agent-mode-button:active {\n  transform: scale(0.96);\n}\n\n.sa-agent-mode-button.sa-agent-mode-build {\n  color: #ffffff;\n  border-color: var(--looks-secondary);\n  background: var(--looks-secondary);\n  font-weight: 600;\n}\n\n.sa-agent-mode-button.sa-agent-mode-build .sa-agent-mode-icon {\n  filter: brightness(0) invert(1) !important;\n}\n\n.sa-agent-mode-button.sa-agent-mode-build:hover {\n  filter: brightness(1.08);\n}\n\n.sa-agent-mode-button.sa-agent-mode-plan {\n  color: var(--text-primary);\n  opacity: 0.85;\n}\n\n.sa-agent-mode-button.sa-agent-mode-plan .sa-agent-mode-icon {\n  filter: grayscale(100%);\n}\n\n.sa-agent-mode-button.sa-agent-mode-plan:hover .sa-agent-mode-icon {\n  filter: none !important;\n}\n\n.sa-agent-model-select-wrapper {\n  position: relative;\n  display: inline-flex;\n  align-items: center;\n  flex: 0 1 auto;\n  min-width: 0;\n  max-width: none;\n}\n\n.sa-agent-model-select {\n  height: 24px;\n  width: auto;\n  min-width: 0;\n  max-width: none;\n  padding: 0 18px 0 7px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  outline: none;\n  color: var(--text-primary);\n  background-color: var(--ui-white);\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 11px;\n  font-weight: 500;\n  white-space: nowrap;\n  appearance: none;\n  -webkit-appearance: none;\n  transition:\n    border-color 0.15s ease,\n    background-color 0.15s ease;\n}\n\n.sa-agent-model-select:hover {\n  border-color: var(--looks-secondary);\n  background-color: var(--ui-primary-transparent);\n}\n\n.sa-agent-model-select:focus {\n  border-color: var(--looks-secondary);\n  box-shadow: 0 0 0 1px var(--looks-secondary);\n}\n\n/* 显式定义下拉展开选项的文字颜色与背景，杜绝因系统深浅色差异导致白底浅灰字或可读性差的问题 */\n.sa-agent-model-select option {\n  color: var(--text-primary) !important;\n  background-color: var(--ui-white) !important;\n  font-size: 12px;\n  font-weight: normal;\n  padding: 4px 8px;\n}\n\n.sa-agent-model-select option:checked {\n  color: var(--looks-secondary) !important;\n  background-color: var(--ui-primary-transparent) !important;\n  font-weight: 600;\n}\n\n.sa-agent-model-select-wrapper::after {\n  content: '';\n  position: absolute;\n  right: 6px;\n  pointer-events: none;\n  width: 0;\n  height: 0;\n  border-left: 3.5px solid transparent;\n  border-right: 3.5px solid transparent;\n  border-top: 4px solid var(--text-primary);\n  opacity: 0.6;\n  transition: opacity 0.15s ease;\n}\n\n.sa-agent-model-select-wrapper:hover::after {\n  opacity: 0.9;\n}\n\n.sa-agent-button {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: 4px;\n  height: 24px;\n  min-height: 24px;\n  padding: 0 10px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 12px;\n  font-weight: 600;\n  white-space: nowrap;\n  transition:\n    opacity 0.15s ease,\n    background 0.15s ease,\n    transform 0.1s ease;\n}\n\n.sa-agent-button:disabled {\n  opacity: 0.45;\n  cursor: not-allowed;\n}\n\n.sa-agent-button:active:not(:disabled) {\n  transform: scale(0.96);\n}\n\n.sa-agent-button-primary {\n  color: #ffffff;\n  background: var(--looks-secondary);\n  border-color: transparent;\n}\n\n.sa-agent-button-primary:hover:not(:disabled) {\n  filter: brightness(1.08);\n  opacity: 0.95;\n}\n\n.sa-agent-button-secondary {\n  color: var(--text-primary);\n  background: transparent;\n}\n\n.sa-agent-button-secondary:hover:not(:disabled) {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-stop-button {\n  color: #d93025;\n  border-color: rgba(217, 48, 37, 0.3);\n}\n\n.sa-agent-stop-button:hover:not(:disabled) {\n  background: rgba(217, 48, 37, 0.08);\n}\n\n.sa-agent-message-meta {\n  display: flex;\n  align-items: center;\n  gap: 5px;\n  margin-top: 4px;\n  font-size: 10px;\n  color: var(--text-primary);\n  opacity: 0.65;\n}\n\n.sa-agent-meta-badge {\n  display: inline-flex;\n  align-items: center;\n  gap: 3px;\n  padding: 1px 5px;\n  border-radius: 3px;\n  background: var(--ui-black-transparent);\n  font-size: 10px;\n  line-height: 1.3;\n}\n\n.sa-agent-meta-icon {\n  width: 11px;\n  height: 11px;\n  flex-shrink: 0;\n}\n\n.sa-agent-meta-mode-build {\n  color: var(--looks-secondary);\n  background: var(--ui-primary-transparent);\n  font-weight: 600;\n}\n\n.sa-agent-meta-mode-build .sa-agent-meta-icon {\n  filter: none !important;\n}\n\n.sa-agent-meta-mode-plan {\n  color: var(--text-primary);\n  background: var(--ui-black-transparent);\n}\n\n.sa-agent-meta-mode-plan .sa-agent-meta-icon {\n  filter: grayscale(100%);\n}\n\n.addons-side-bar .sa-agent-header {\n  padding: 6px 8px;\n}\n\n.addons-side-bar .sa-agent-heading {\n  font-size: 12px;\n}\n\n.addons-side-bar .sa-agent-messages {\n  padding: 8px;\n}\n\n.addons-side-bar .sa-agent-composer {\n  padding: 6px 6px 8px;\n}\n\n.addons-side-bar .sa-agent-message-role {\n  display: none;\n}\n\n.addons-side-bar .sa-agent-bubble {\n  max-width: 100%;\n}\n\n.addons-side-bar .sa-agent-button {\n  min-height: 24px;\n  padding: 0 7px;\n}\n\n.addons-side-bar .sa-agent-input {\n  height: 20px;\n  min-height: 20px;\n  max-height: 120px;\n  padding: 0 4px;\n  font-size: 12px;\n  line-height: 20px;\n}\n\n.sa-agent-toggle-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n}\n\n.sa-agent-toggle-label {\n  font-size: 12px;\n  color: var(--text-primary-transparent);\n}\n\n.addons-bottom-panel-button-bar .sa-agent-toggle-button {\n  box-sizing: border-box;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  gap: 6px;\n  height: 24px;\n  min-height: 24px;\n  margin: 0;\n  padding: 0 12px;\n  border: 0;\n  border-top: 2px solid transparent;\n  border-right: 1px solid var(--ui-black-transparent);\n  border-bottom: 0;\n  border-left: 2px solid transparent;\n  border-radius: 0;\n  color: var(--text-primary-transparent);\n  background: var(--ui-white);\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 12px;\n  font-weight: normal;\n  line-height: 1;\n  white-space: nowrap;\n  transition: none;\n}\n\n.addons-bottom-panel-button-bar .sa-agent-toggle-button:hover {\n  background: var(--ui-primary);\n}\n\n.addons-bottom-panel-button-bar .sa-agent-toggle-button.sa-agent-toggle-active {\n  color: var(--looks-secondary) !important;\n  background: var(--ui-white) !important;\n  border-bottom: 2px solid var(--looks-secondary) !important;\n  font-weight: bold !important;\n}\n\n.addons-bottom-panel-button-bar .sa-agent-toggle-button.sa-agent-toggle-active:hover {\n  background: var(--ui-white) !important;\n}\n\n.addons-bottom-panel-button-bar .sa-agent-toggle-button.sa-agent-toggle-active .sa-agent-toggle-label {\n  color: var(--looks-secondary) !important;\n  font-weight: bold !important;\n}\n\n.addons-bottom-panel-button-bar .sa-agent-toggle-button .sa-agent-toggle-icon {\n  width: 16px !important;\n  height: 16px !important;\n  margin: 0 !important;\n  filter: grayscale(100%) !important;\n  transition: filter 0.2s ease !important;\n}\n\n/* 仅在激活状态下图标恢复主题色，hover 状态保持灰度 */\n.addons-bottom-panel-button-bar .sa-agent-toggle-button.sa-agent-toggle-active .sa-agent-toggle-icon {\n  filter: none !important;\n}\n\n/* VSCode 布局下的侧边栏按钮样式 - 严格对齐 SPA、AddToBar 与 Terminal 规范 */\n.sa-agent-toggle-tab.vscode-tab,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab {\n  box-sizing: border-box;\n  display: flex;\n  flex-direction: column;\n  align-items: center;\n  justify-content: center;\n  width: 40px;\n  height: 40px !important;\n  min-width: 40px;\n  min-height: 40px !important;\n  flex-grow: 0;\n  flex-shrink: 0;\n  padding: 5px 0 !important;\n  margin: 0 !important;\n  border: 0 !important;\n  border-radius: 0 !important;\n  color: inherit;\n  background-color: transparent !important;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 0;\n  line-height: 0;\n  outline: none;\n  appearance: none;\n  position: relative;\n  transition: none;\n}\n\n.sa-agent-toggle-tab.vscode-tab:hover,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab:hover {\n  border-color: transparent !important;\n}\n\n/* VSCode 侧边栏按钮图标 - 默认未激活状态为 100% 灰度 */\n.sa-agent-toggle-tab.vscode-tab .sa-agent-toggle-icon,\n.sa-agent-toggle-tab.vscode-tab img,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab .sa-agent-toggle-icon,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab img {\n  width: 22px;\n  height: auto;\n  margin: 0 !important;\n  filter: grayscale(100%);\n  -webkit-filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\n/* VSCode 侧边栏按钮 hover 状态：规范只提升亮度（brightness(150%)），保持灰度，不包含饱和度 */\n.sa-agent-toggle-tab.vscode-tab:not(.sa-agent-toggle-active):not(.is-selected):hover .sa-agent-toggle-icon,\n.sa-agent-toggle-tab.vscode-tab:not(.sa-agent-toggle-active):not(.is-selected):hover img,\n[class*='tabs'][class*='vscodeList']\n  .sa-agent-toggle-tab.vscode-tab:not(.sa-agent-toggle-active):not(.is-selected):hover\n  .sa-agent-toggle-icon,\n[class*='tabs'][class*='vscodeList']\n  .sa-agent-toggle-tab.vscode-tab:not(.sa-agent-toggle-active):not(.is-selected):hover\n  img {\n  filter: brightness(150%) grayscale(100%) !important;\n  -webkit-filter: brightness(150%) grayscale(100%) !important;\n}\n\n.sa-agent-toggle-tab.vscode-tab:focus-visible,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab:focus-visible {\n  outline: 2px solid var(--looks-secondary);\n  outline-offset: -2px;\n}\n\n/* VSCode 布局下按钮激活/选中状态：背景变白，左侧呈现主题强调色指示条 */\n.sa-agent-toggle-tab.vscode-tab.sa-agent-toggle-active,\n.sa-agent-toggle-tab.vscode-tab.is-selected,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab.sa-agent-toggle-active,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab.is-selected {\n  background-color: var(--ui-white) !important;\n  box-shadow: inset 3px 0px 0px 0px var(--looks-secondary) !important;\n}\n\n/* 激活状态下图标恢复主题色（移除灰度，展现饱和度） */\n.sa-agent-toggle-tab.vscode-tab.sa-agent-toggle-active .sa-agent-toggle-icon,\n.sa-agent-toggle-tab.vscode-tab.sa-agent-toggle-active img,\n.sa-agent-toggle-tab.vscode-tab.is-selected .sa-agent-toggle-icon,\n.sa-agent-toggle-tab.vscode-tab.is-selected img,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab.sa-agent-toggle-active .sa-agent-toggle-icon,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab.sa-agent-toggle-active img,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab.is-selected .sa-agent-toggle-icon,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab.is-selected img {\n  filter: grayscale(0%) !important;\n  -webkit-filter: grayscale(0%) !important;\n}\n\n.sa-agent-settings-panel {\n  display: none;\n  flex: 1;\n  flex-direction: column;\n  min-height: 0;\n  overflow-y: auto;\n  box-sizing: border-box;\n  padding: 10px 12px 12px;\n  color: var(--text-primary);\n  background: var(--ui-white);\n}\n\n.sa-agent-settings-header {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  flex-shrink: 0;\n  padding-bottom: 8px;\n  margin-bottom: 12px;\n  border-bottom: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-settings-back {\n  box-sizing: border-box;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 24px;\n  height: 24px;\n  min-width: 24px;\n  padding: 0;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  transition: all 0.15s ease;\n}\n\n.sa-agent-settings-back:hover {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-settings-back:active {\n  transform: scale(0.95);\n}\n\n.sa-agent-settings-back-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\n.sa-agent-settings-back:hover .sa-agent-settings-back-icon {\n  filter: none !important;\n}\n\n.sa-agent-settings-title {\n  font-size: 13px;\n  font-weight: bold;\n}\n\n.addons-bottom-panel .sa-agent-settings-panel {\n  width: 100%;\n  max-width: 960px;\n  align-self: center;\n}\n\n.addons-side-bar .sa-agent-settings-panel {\n  padding: 8px;\n}\n\n.sa-agent-settings {\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n}\n\n.sa-agent-settings-field {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n}\n\n.sa-agent-settings-field-toggle {\n  flex-direction: row;\n  align-items: center;\n  justify-content: space-between;\n  gap: 12px;\n  cursor: pointer;\n}\n\n.sa-agent-settings-label {\n  font-size: 12px;\n  font-weight: bold;\n  color: var(--text-primary);\n}\n\n.sa-agent-settings-input {\n  box-sizing: border-box;\n  width: 100%;\n  min-height: 32px;\n  padding: 6px 8px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  outline: none;\n  color: var(--text-primary);\n  background: var(--ui-white);\n  font-family: inherit;\n  font-size: 12px;\n  transition: none;\n}\n\n.sa-agent-settings-input:focus {\n  border-color: var(--looks-secondary);\n}\n\n.sa-agent-settings-checkbox {\n  flex-shrink: 0;\n  width: 16px;\n  height: 16px;\n  margin: 2px 0;\n  align-self: flex-start;\n  cursor: pointer;\n}\n\n.sa-agent-settings-textarea {\n  min-height: 100px;\n  resize: vertical;\n  font-family: 'Courier New', monospace;\n}\n\n.sa-agent-settings-select {\n  height: auto;\n  min-height: 28px;\n  padding: 4px 6px;\n  cursor: pointer;\n}\n\n.sa-agent-settings-note {\n  font-size: 11px;\n  line-height: 1.4;\n  opacity: 0.7;\n}\n\n.sa-agent-settings-hint {\n  font-size: 11px;\n  line-height: 1.4;\n  opacity: 0.7;\n  overflow-wrap: anywhere;\n}\n\n.sa-agent-settings-request-json {\n  box-sizing: border-box;\n  max-height: 260px;\n  margin: 0;\n  padding: 8px;\n  overflow: auto;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  background: rgba(0, 0, 0, 0.08);\n  color: var(--text-primary);\n  font-family: 'Courier New', monospace;\n  font-size: 11px;\n  line-height: 1.5;\n  white-space: pre;\n}\n\n.sa-agent-settings-error {\n  color: #d93025;\n  font-size: 12px;\n}\n\n.sa-agent-settings-buttons {\n  display: flex;\n  justify-content: flex-end;\n  gap: 8px;\n  padding-top: 4px;\n}\n\n/* 内部滚动条统一规范：细长矩形（无圆角，现代 IDE 极简风格） */\n.sa-agent-container *::-webkit-scrollbar,\n.sa-agent-messages::-webkit-scrollbar,\n.sa-agent-settings-panel::-webkit-scrollbar,\n.sa-agent-conversation-list::-webkit-scrollbar,\n.sa-agent-session-panel::-webkit-scrollbar {\n  width: 4px !important;\n  height: 4px !important;\n}\n\n.sa-agent-container *::-webkit-scrollbar-track,\n.sa-agent-messages::-webkit-scrollbar-track,\n.sa-agent-settings-panel::-webkit-scrollbar-track,\n.sa-agent-conversation-list::-webkit-scrollbar-track,\n.sa-agent-session-panel::-webkit-scrollbar-track {\n  background: transparent !important;\n}\n\n.sa-agent-container *::-webkit-scrollbar-thumb,\n.sa-agent-messages::-webkit-scrollbar-thumb,\n.sa-agent-settings-panel::-webkit-scrollbar-thumb,\n.sa-agent-conversation-list::-webkit-scrollbar-thumb,\n.sa-agent-session-panel::-webkit-scrollbar-thumb {\n  border-radius: 0 !important;\n  background: rgba(128, 128, 128, 0.35) !important;\n  transition: background 0.15s ease;\n}\n\n.sa-agent-container *::-webkit-scrollbar-thumb:hover,\n.sa-agent-messages::-webkit-scrollbar-thumb:hover,\n.sa-agent-settings-panel::-webkit-scrollbar-thumb:hover,\n.sa-agent-conversation-list::-webkit-scrollbar-thumb:hover,\n.sa-agent-session-panel::-webkit-scrollbar-thumb:hover {\n  background: rgba(128, 128, 128, 0.6) !important;\n}\n\n.sa-agent-container *::-webkit-scrollbar-corner {\n  background: transparent !important;\n}\n\n.sa-agent-container,\n.sa-agent-container * {\n  scrollbar-width: thin;\n  scrollbar-color: rgba(128, 128, 128, 0.35) transparent;\n}\n\n.sa-agent-md-table-wrap {\n  max-width: 100%;\n  margin: 8px 0;\n  overflow-x: auto;\n  -webkit-overflow-scrolling: touch;\n}\n\n.sa-agent-md-table {\n  width: max-content;\n  min-width: 100%;\n  border-collapse: collapse;\n  font-size: 12px;\n  line-height: 1.5;\n}\n\n.sa-agent-md-table th,\n.sa-agent-md-table td {\n  padding: 4px 8px;\n  border: 1px solid var(--ui-black-transparent);\n  text-align: left;\n  vertical-align: top;\n}\n\n.sa-agent-md-table th {\n  font-weight: bold;\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-md-table tr:nth-child(even) td {\n  background: rgba(0, 0, 0, 0.04);\n}\n\n.sa-agent-md-table pre,\n.sa-agent-md-table code {\n  white-space: pre-wrap;\n}\n\n.sa-agent-md-task {\n  width: 14px;\n  height: 14px;\n  margin: 0 6px 0 0;\n  vertical-align: middle;\n  cursor: default;\n  accent-color: var(--looks-secondary);\n}\n\n.sa-agent-md-image {\n  display: inline-block;\n  padding: 1px 6px;\n  border: 1px dashed var(--ui-black-transparent);\n  border-radius: 3px;\n  font-size: 12px;\n  opacity: 0.85;\n}\n\n/* Scrathon converter & debug window (standalone, draggable) */\n.sa-agent-scrathon-window {\n  position: fixed;\n  top: 90px;\n  left: 90px;\n  display: none;\n  flex-direction: column;\n  width: 560px;\n  height: 480px;\n  min-width: 360px;\n  min-height: 280px;\n  box-sizing: border-box;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 8px;\n  background: var(--ui-white);\n  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);\n  color: var(--text-primary);\n  z-index: 1000;\n  overflow: hidden;\n  resize: both;\n}\n\n.sa-agent-scrathon-header {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-shrink: 0;\n  padding: 8px 12px;\n  border-bottom: 1px solid var(--ui-black-transparent);\n  background: var(--ui-primary-transparent);\n  cursor: move;\n  user-select: none;\n}\n\n.sa-agent-scrathon-title {\n  font-size: 13px;\n  font-weight: bold;\n}\n\n.sa-agent-scrathon-close {\n  border: none;\n  background: none;\n  color: inherit;\n  font-size: 20px;\n  line-height: 1;\n  padding: 0 4px;\n  cursor: pointer;\n}\n\n.sa-agent-scrathon-body {\n  display: flex;\n  flex: 1;\n  flex-direction: column;\n  gap: 8px;\n  min-height: 0;\n  padding: 10px;\n}\n\n.sa-agent-scrathon-toolbar {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  flex-shrink: 0;\n  flex-wrap: wrap;\n}\n\n.sa-agent-scrathon-target-group {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  min-width: 180px;\n}\n\n.sa-agent-scrathon-label {\n  font-size: 12px;\n  font-weight: bold;\n  white-space: nowrap;\n}\n\n.sa-agent-scrathon-select {\n  flex: 1;\n  min-height: 28px;\n  padding: 4px 6px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  background: var(--ui-white);\n  color: var(--text-primary);\n  font-size: 12px;\n}\n\n.sa-agent-scrathon-buttons {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  flex-shrink: 0;\n  flex-wrap: wrap;\n}\n\n.sa-agent-scrathon-editor-header {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  padding: 2px 2px;\n  font-size: 11px;\n}\n\n.sa-agent-scrathon-panel-actions {\n  display: flex;\n  align-items: center;\n  gap: 4px;\n}\n\n.sa-agent-scrathon-panel-btn {\n  border: 1px solid var(--ui-black-transparent);\n  background: var(--ui-white);\n  border-radius: 4px;\n  font-size: 11px;\n  padding: 2px 6px;\n  cursor: pointer;\n  color: var(--text-primary);\n  line-height: 1.2;\n}\n\n.sa-agent-scrathon-panel-btn:hover {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-scrathon-code {\n  flex: 1;\n  min-height: 0;\n  box-sizing: border-box;\n  width: 100%;\n  padding: 8px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  outline: none;\n  resize: none;\n  background: var(--ui-white);\n  color: var(--text-primary);\n  font-family: 'Courier New', monospace;\n  font-size: 12px;\n  line-height: 1.5;\n  white-space: pre;\n  overflow: auto;\n  tab-size: 4;\n}\n\n.sa-agent-scrathon-code:focus {\n  border-color: var(--looks-secondary);\n}\n\n.sa-agent-scrathon-status {\n  flex-shrink: 0;\n  max-height: 90px;\n  margin: 0;\n  padding: 4px 6px;\n  border-radius: 4px;\n  background: rgba(0, 0, 0, 0.03);\n  overflow: auto;\n  font-family: 'Courier New', monospace;\n  font-size: 11px;\n  line-height: 1.4;\n  white-space: pre-wrap;\n  color: var(--text-primary);\n}\n\n.sa-agent-scrathon-status-error {\n  color: #d93025;\n  background: rgba(217, 48, 37, 0.08);\n}\n\n.sa-agent-scrathon-status-success {\n  color: #0d8050;\n  background: rgba(13, 128, 80, 0.08);\n}\n\n.sa-agent-scrathon-window ::-webkit-scrollbar {\n  width: 8px;\n  height: 8px;\n}\n\n.sa-agent-scrathon-window ::-webkit-scrollbar-thumb {\n  border-radius: 0;\n  background: rgba(128, 128, 128, 0.35);\n}\n\n.sa-agent-scrathon-window ::-webkit-scrollbar-thumb:hover {\n  background: rgba(128, 128, 128, 0.6);\n}\n"],"sourceRoot":""}]);
 // Exports
 module.exports = ___CSS_LOADER_EXPORT___;
 
@@ -17632,7 +18285,85 @@ __webpack_require__.r(__webpack_exports__);
 /* harmony export */   "default": () => (__WEBPACK_DEFAULT_EXPORT__)
 /* harmony export */ });
 
-    const original = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#855cd6\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n  <path d=\"m15 12-8.5 8.5a2.12 2.12 0 1 1-3-3L12 9\"></path>\n  <path d=\"M17.64 15 22 10.64\"></path>\n  <path d=\"m20.91 9.26-1.4-1.4a2.78 2.78 0 0 0-3.93 0L14.5 9\"></path>\n  <path d=\"m9 14.5 1.14-1.08a2.78 2.78 0 0 0 0-3.93l-1.4-1.4\"></path>\n  <path d=\"M14 6.5 17.5 3\"></path>\n</svg>\n";
+    const original = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 512 512\" width=\"128\" height=\"128\">\n  <path fill=\"none\" stroke=\"#855cd6\" stroke-linecap=\"round\" stroke-miterlimit=\"10\" stroke-width=\"32\"\n    d=\"M393.87 190a32.1 32.1 0 0 1-45.25 0l-26.57-26.57a32.09 32.09 0 0 1 0-45.26L382.19 58a1 1 0 0 0-.3-1.64c-38.82-16.64-89.15-8.16-121.11 23.57c-30.58 30.35-32.32 76-21.12 115.84a31.93 31.93 0 0 1-9.06 32.08L64 380a48.17 48.17 0 1 0 68 68l153.86-167a31.93 31.93 0 0 1 31.6-9.13c39.54 10.59 84.54 8.6 114.72-21.19c32.49-32 39.5-88.56 23.75-120.93a1 1 0 0 0-1.6-.26Z\" />\n  <circle cx=\"96\" cy=\"416\" r=\"16\" fill=\"#855cd6\" />\n</svg>";
+
+    const getSRC = () => {
+        const recolored = typeof Recolor === 'object' ? (
+            original.replace(/#855cd6/gi, Recolor.primary)
+        ) : original;
+        return 'data:image/svg+xml;,' + encodeURIComponent(recolored);
+    };
+
+    /* harmony default export */ const __WEBPACK_DEFAULT_EXPORT__ = (getSRC);
+
+
+/***/ },
+
+/***/ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-diff-blocks.svg"
+/*!*********************************************************************************************!*\
+  !*** ./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-diff-blocks.svg ***!
+  \*********************************************************************************************/
+(__unused_webpack_module, __webpack_exports__, __webpack_require__) {
+
+"use strict";
+__webpack_require__.r(__webpack_exports__);
+/* harmony export */ __webpack_require__.d(__webpack_exports__, {
+/* harmony export */   "default": () => (__WEBPACK_DEFAULT_EXPORT__)
+/* harmony export */ });
+
+    const original = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#855cd6\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n  <rect x=\"4\" y=\"4\" width=\"16\" height=\"6\" rx=\"1.5\"></rect>\n  <rect x=\"4\" y=\"14\" width=\"9\" height=\"6\" rx=\"1.5\"></rect>\n  <rect x=\"16\" y=\"14\" width=\"4\" height=\"6\" rx=\"1.5\"></rect>\n</svg>\n";
+
+    const getSRC = () => {
+        const recolored = typeof Recolor === 'object' ? (
+            original.replace(/#855cd6/gi, Recolor.primary)
+        ) : original;
+        return 'data:image/svg+xml;,' + encodeURIComponent(recolored);
+    };
+
+    /* harmony default export */ const __WEBPACK_DEFAULT_EXPORT__ = (getSRC);
+
+
+/***/ },
+
+/***/ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-diff-text.svg"
+/*!*******************************************************************************************!*\
+  !*** ./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-diff-text.svg ***!
+  \*******************************************************************************************/
+(__unused_webpack_module, __webpack_exports__, __webpack_require__) {
+
+"use strict";
+__webpack_require__.r(__webpack_exports__);
+/* harmony export */ __webpack_require__.d(__webpack_exports__, {
+/* harmony export */   "default": () => (__WEBPACK_DEFAULT_EXPORT__)
+/* harmony export */ });
+
+    const original = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#855cd6\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n  <path d=\"m8 6-4 6 4 6\"></path>\n  <path d=\"m16 6 4 6-4 6\"></path>\n  <path d=\"M13.5 5 10.5 19\"></path>\n</svg>\n";
+
+    const getSRC = () => {
+        const recolored = typeof Recolor === 'object' ? (
+            original.replace(/#855cd6/gi, Recolor.primary)
+        ) : original;
+        return 'data:image/svg+xml;,' + encodeURIComponent(recolored);
+    };
+
+    /* harmony default export */ const __WEBPACK_DEFAULT_EXPORT__ = (getSRC);
+
+
+/***/ },
+
+/***/ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-exchange.svg"
+/*!******************************************************************************************!*\
+  !*** ./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-exchange.svg ***!
+  \******************************************************************************************/
+(__unused_webpack_module, __webpack_exports__, __webpack_require__) {
+
+"use strict";
+__webpack_require__.r(__webpack_exports__);
+/* harmony export */ __webpack_require__.d(__webpack_exports__, {
+/* harmony export */   "default": () => (__WEBPACK_DEFAULT_EXPORT__)
+/* harmony export */ });
+
+    const original = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" width=\"128\" height=\"128\">\r\n    <g fill=\"none\" stroke=\"#855cd6\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-width=\"2\">\r\n        <path d=\"M3 18a2 2 0 1 0 4 0a2 2 0 1 0-4 0M17 6a2 2 0 1 0 4 0a2 2 0 1 0-4 0\" />\r\n        <path d=\"M19 8v5a5 5 0 0 1-5 5h-3l3-3m0 6l-3-3m-6-2v-5a5 5 0 0 1 5-5h3l-3-3m0 6l3-3\" />\r\n    </g>\r\n</svg>";
 
     const getSRC = () => {
         const recolored = typeof Recolor === 'object' ? (
