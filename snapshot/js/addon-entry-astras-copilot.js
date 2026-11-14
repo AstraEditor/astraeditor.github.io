@@ -989,7 +989,8 @@ const describeCoreBlocks = function describeCoreBlocks() {
 __webpack_require__.r(__webpack_exports__);
 /* harmony export */ __webpack_require__.d(__webpack_exports__, {
 /* harmony export */   buildRequestBody: () => (/* binding */ buildRequestBody),
-/* harmony export */   callChatCompletion: () => (/* binding */ callChatCompletion)
+/* harmony export */   callChatCompletion: () => (/* binding */ callChatCompletion),
+/* harmony export */   isRetryableError: () => (/* binding */ isRetryableError)
 /* harmony export */ });
 function _slicedToArray(r, e) { return _arrayWithHoles(r) || _iterableToArrayLimit(r, e) || _unsupportedIterableToArray(r, e) || _nonIterableRest(); }
 function _nonIterableRest() { throw new TypeError("Invalid attempt to destructure non-iterable instance.\nIn order to be iterable, non-array objects must have a [Symbol.iterator]() method."); }
@@ -1311,11 +1312,13 @@ const readStreamingResponse = async (response, onDelta, onReasoning, idleTimeout
   }
 };
 
+/** HTTP statuses that describe a transient server/proxy condition. */
+const RETRYABLE_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504, 522, 524]);
+
 /**
  * Whether an error should be retried.
- * API request errors (such as HTTP 404, 502, or application errors with status code) must NOT be retried.
- * User aborts must NOT be retried.
- * Other errors (empty response, network timeout, stream drops, parse error, etc.) must be retried.
+ * Transient failures (network drops, stream interruptions, timeouts, HTTP 408/429/5xx)
+ * are retried. Application errors (bad key, invalid request, 4xx) and user aborts are not.
  * @param {Error} error Error to inspect.
  * @returns {boolean} Whether the request should be retried.
  */
@@ -1323,9 +1326,13 @@ const isRetryableError = error => {
   if (!error) return false;
   // User explicitly aborted the request
   if (error.name === 'AbortError') return false;
-  // API request errors: HTTP status codes (e.g. 404, 502, 500) or application errors (status 0)
-  if (Number.isInteger(error.status)) return false;
-  // All other errors (empty response, network timeout, stream failures, etc.) must be retried
+  if (Number.isInteger(error.status)) {
+    // HTTP status: only transient conditions are retried.
+    if (error.status >= 400) return RETRYABLE_STATUSES.has(error.status);
+    // Status 0 marks an application-level error reported by the API payload.
+    return false;
+  }
+  // No status: empty response, network timeout, stream drop, parse error.
   return true;
 };
 
@@ -1496,6 +1503,555 @@ const callChatCompletion = async _ref5 => {
       await wait(delay, signal);
     }
   }
+};
+
+/***/ },
+
+/***/ "./src/addons/addons/astras-copilot/agent/config.js"
+/*!**********************************************************!*\
+  !*** ./src/addons/addons/astras-copilot/agent/config.js ***!
+  \**********************************************************/
+(__unused_webpack_module, __webpack_exports__, __webpack_require__) {
+
+"use strict";
+__webpack_require__.r(__webpack_exports__);
+/* harmony export */ __webpack_require__.d(__webpack_exports__, {
+/* harmony export */   CONFIG_KEY: () => (/* binding */ CONFIG_KEY),
+/* harmony export */   DEFAULT_CONFIG: () => (/* binding */ DEFAULT_CONFIG),
+/* harmony export */   DEFAULT_CONTEXT_WINDOW: () => (/* binding */ DEFAULT_CONTEXT_WINDOW),
+/* harmony export */   DEFAULT_MAX_STEPS: () => (/* binding */ DEFAULT_MAX_STEPS),
+/* harmony export */   DEFAULT_MODELS: () => (/* binding */ DEFAULT_MODELS),
+/* harmony export */   LEGACY_CONFIG_KEYS: () => (/* binding */ LEGACY_CONFIG_KEYS),
+/* harmony export */   MAX_ALLOWED_CONTEXT_WINDOW: () => (/* binding */ MAX_ALLOWED_CONTEXT_WINDOW),
+/* harmony export */   MAX_ALLOWED_STEPS: () => (/* binding */ MAX_ALLOWED_STEPS),
+/* harmony export */   REASONING_EFFORTS: () => (/* binding */ REASONING_EFFORTS),
+/* harmony export */   buildApiEndpoint: () => (/* binding */ buildApiEndpoint),
+/* harmony export */   clampNumber: () => (/* binding */ clampNumber),
+/* harmony export */   getApiBaseUrl: () => (/* binding */ getApiBaseUrl),
+/* harmony export */   loadConfig: () => (/* binding */ loadConfig),
+/* harmony export */   normalizeConfig: () => (/* binding */ normalizeConfig),
+/* harmony export */   saveConfig: () => (/* binding */ saveConfig)
+/* harmony export */ });
+/**
+ * Astra Copilot agent configuration.
+ *
+ * Defaults, normalization and the localStorage layout live here so the UI only
+ * has to deal with a validated config object. Legacy keys from the previous
+ * version are migrated once and then removed: keeping them around would leave a
+ * second plain-text copy of the API key in storage.
+ */
+
+const CONFIG_KEY = 'astras-agent-config-v2';
+/** Keys written by the old AC build. Removed after a successful migration. */
+const LEGACY_CONFIG_KEYS = ['astras_apiUrl', 'astras_apiKey', 'astras_model'];
+const DEFAULT_MODELS = ['gpt-4o-mini', 'gpt-4o', 'claude-3-7-sonnet', 'claude-3-5-sonnet', 'deepseek-chat', 'deepseek-reasoner'];
+const REASONING_EFFORTS = ['default', 'low', 'high', 'max'];
+
+/** Tool-call round trips per request. Deliberately generous; editable in settings. */
+const DEFAULT_MAX_STEPS = 24;
+const MAX_ALLOWED_STEPS = 200;
+
+/** Assumed context window, used by the usage dial. Editable in settings. */
+const DEFAULT_CONTEXT_WINDOW = 128000;
+const MAX_ALLOWED_CONTEXT_WINDOW = 2000000;
+const DEFAULT_CONFIG = {
+  apiUrl: 'https://api.openai.com/v1/chat/completions',
+  apiKey: '',
+  model: 'gpt-4o-mini',
+  models: DEFAULT_MODELS.join('\n'),
+  headers: {},
+  stream: true,
+  temperature: 0.2,
+  maxTokens: 3000,
+  retries: 2,
+  maxSteps: DEFAULT_MAX_STEPS,
+  contextWindow: DEFAULT_CONTEXT_WINDOW,
+  reasoningEffort: 'default',
+  streamIdleTimeoutMs: 30000
+};
+
+/**
+ * Clamp a numeric setting without letting empty or invalid input collapse to 0.
+ * `Number('') === 0`, which used to silently turn a cleared temperature field
+ * into 0 degrees.
+ * @param {*} value Raw input value.
+ * @param {number} min Lower bound.
+ * @param {number} max Upper bound.
+ * @param {number} fallback Value used when input is empty or not a number.
+ * @returns {number} Clamped number.
+ */
+const clampNumber = (value, min, max, fallback) => {
+  if (value === '' || value === null || value === undefined) return fallback;
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(max, Math.max(min, parsed));
+};
+
+/**
+ * Strip the endpoint suffix so the settings field shows a base URL.
+ * @param {string} apiUrl Full endpoint.
+ * @returns {string} Base URL.
+ */
+const getApiBaseUrl = apiUrl => String(apiUrl || '').trim().replace(/\/+$/, '').replace(/\/chat\/completions$/i, '');
+
+/**
+ * Convert the base URL entered by the user to a full chat-completions URL.
+ * @param {string} baseUrl Base URL, for example https://api.example.com/v1.
+ * @returns {string} Full endpoint.
+ */
+const buildApiEndpoint = baseUrl => {
+  const value = String(baseUrl || '').trim().replace(/\/+$/, '');
+  if (!value) return DEFAULT_CONFIG.apiUrl;
+  if (/\/chat\/completions$/i.test(value)) return value;
+  if (/\/v\d+[a-z0-9.]*$/i.test(value)) return "".concat(value, "/chat/completions");
+  return "".concat(value, "/v1/chat/completions");
+};
+
+/**
+ * Normalize a raw stored object into a complete config.
+ * @param {object|null} [stored] Parsed storage value.
+ * @returns {object} Config.
+ */
+const normalizeConfig = stored => {
+  const source = stored && typeof stored === 'object' ? stored : {};
+  return {
+    apiUrl: typeof source.apiUrl === 'string' && source.apiUrl ? source.apiUrl : DEFAULT_CONFIG.apiUrl,
+    apiKey: typeof source.apiKey === 'string' ? source.apiKey : DEFAULT_CONFIG.apiKey,
+    model: typeof source.model === 'string' && source.model ? source.model : DEFAULT_CONFIG.model,
+    models: typeof source.models === 'string' && source.models ? source.models : DEFAULT_CONFIG.models,
+    headers: source.headers && typeof source.headers === 'object' && !Array.isArray(source.headers) ? source.headers : {},
+    stream: source.stream !== false,
+    temperature: clampNumber(source.temperature, 0, 2, DEFAULT_CONFIG.temperature),
+    maxTokens: clampNumber(source.maxTokens, 1, 32000, DEFAULT_CONFIG.maxTokens),
+    retries: clampNumber(source.retries, 0, 5, DEFAULT_CONFIG.retries),
+    maxSteps: clampNumber(source.maxSteps, 1, MAX_ALLOWED_STEPS, DEFAULT_CONFIG.maxSteps),
+    contextWindow: clampNumber(source.contextWindow, 1000, MAX_ALLOWED_CONTEXT_WINDOW, DEFAULT_CONFIG.contextWindow),
+    reasoningEffort: REASONING_EFFORTS.includes(source.reasoningEffort) ? source.reasoningEffort : 'default',
+    streamIdleTimeoutMs: clampNumber(source.streamIdleTimeoutMs, 0, 10 * 60 * 1000, DEFAULT_CONFIG.streamIdleTimeoutMs)
+  };
+};
+
+/**
+ * Get the storage object, tolerating private-mode / disabled storage.
+ * @returns {?Storage} Storage, or null.
+ */
+const defaultStorage = () => {
+  try {
+    return typeof localStorage === 'undefined' ? null : localStorage;
+  } catch (error) {
+    return null;
+  }
+};
+
+/**
+ * Load the config, migrating the legacy AC keys once and then deleting them.
+ * @param {?Storage} [storage] Storage to use.
+ * @returns {object} Config.
+ */
+const loadConfig = function loadConfig() {
+  let storage = arguments.length > 0 && arguments[0] !== undefined ? arguments[0] : defaultStorage();
+  let stored = null;
+  let migrated = false;
+  if (storage) {
+    try {
+      stored = JSON.parse(storage.getItem(CONFIG_KEY) || 'null');
+    } catch (error) {
+      stored = null;
+    }
+    if (!stored || typeof stored !== 'object') {
+      try {
+        const legacyUrl = storage.getItem('astras_apiUrl');
+        const legacyKey = storage.getItem('astras_apiKey');
+        const legacyModel = storage.getItem('astras_model');
+        if (legacyUrl || legacyKey || legacyModel) {
+          stored = {
+            apiUrl: legacyUrl || DEFAULT_CONFIG.apiUrl,
+            apiKey: legacyKey || '',
+            model: legacyModel || DEFAULT_CONFIG.model,
+            headers: {}
+          };
+          migrated = true;
+        }
+      } catch (error) {
+        stored = null;
+      }
+    }
+  }
+  const config = normalizeConfig(stored);
+  if (storage) {
+    try {
+      if (migrated) storage.setItem(CONFIG_KEY, JSON.stringify(config));
+      if (migrated || LEGACY_CONFIG_KEYS.some(key => storage.getItem(key) !== null)) {
+        for (const key of LEGACY_CONFIG_KEYS) storage.removeItem(key);
+      }
+    } catch (error) {
+      // Keep working with the in-memory config if storage is unavailable.
+    }
+  }
+  return config;
+};
+
+/**
+ * Persist a config.
+ * @param {object} config Config.
+ * @param {?Storage} [storage] Storage to use.
+ */
+const saveConfig = function saveConfig(config) {
+  let storage = arguments.length > 1 && arguments[1] !== undefined ? arguments[1] : defaultStorage();
+  if (!storage) return;
+  try {
+    storage.setItem(CONFIG_KEY, JSON.stringify(config));
+  } catch (error) {
+    // Ignore storage failures.
+  }
+};
+
+/***/ },
+
+/***/ "./src/addons/addons/astras-copilot/agent/conversations.js"
+/*!*****************************************************************!*\
+  !*** ./src/addons/addons/astras-copilot/agent/conversations.js ***!
+  \*****************************************************************/
+(__unused_webpack_module, __webpack_exports__, __webpack_require__) {
+
+"use strict";
+__webpack_require__.r(__webpack_exports__);
+/* harmony export */ __webpack_require__.d(__webpack_exports__, {
+/* harmony export */   CONVERSATIONS_KEY: () => (/* binding */ CONVERSATIONS_KEY),
+/* harmony export */   LEGACY_CONVERSATIONS_KEY: () => (/* binding */ LEGACY_CONVERSATIONS_KEY),
+/* harmony export */   LEGACY_HISTORY_KEY: () => (/* binding */ LEGACY_HISTORY_KEY),
+/* harmony export */   MAX_CONVERSATIONS_PER_PROJECT: () => (/* binding */ MAX_CONVERSATIONS_PER_PROJECT),
+/* harmony export */   MAX_HISTORY_MESSAGES: () => (/* binding */ MAX_HISTORY_MESSAGES),
+/* harmony export */   MAX_PROJECTS: () => (/* binding */ MAX_PROJECTS),
+/* harmony export */   UNKNOWN_PROJECT_ID: () => (/* binding */ UNKNOWN_PROJECT_ID),
+/* harmony export */   createConversation: () => (/* binding */ createConversation),
+/* harmony export */   createConversationId: () => (/* binding */ createConversationId),
+/* harmony export */   emptyStore: () => (/* binding */ emptyStore),
+/* harmony export */   getConversationTitle: () => (/* binding */ getConversationTitle),
+/* harmony export */   getProjectConversations: () => (/* binding */ getProjectConversations),
+/* harmony export */   listAllConversations: () => (/* binding */ listAllConversations),
+/* harmony export */   loadStore: () => (/* binding */ loadStore),
+/* harmony export */   makeConversationTitle: () => (/* binding */ makeConversationTitle),
+/* harmony export */   migrateLegacyStore: () => (/* binding */ migrateLegacyStore),
+/* harmony export */   normalizeMessages: () => (/* binding */ normalizeMessages),
+/* harmony export */   removeConversation: () => (/* binding */ removeConversation),
+/* harmony export */   saveStore: () => (/* binding */ saveStore),
+/* harmony export */   setProjectConversations: () => (/* binding */ setProjectConversations),
+/* harmony export */   trimConversations: () => (/* binding */ trimConversations)
+/* harmony export */ });
+function _slicedToArray(r, e) { return _arrayWithHoles(r) || _iterableToArrayLimit(r, e) || _unsupportedIterableToArray(r, e) || _nonIterableRest(); }
+function _nonIterableRest() { throw new TypeError("Invalid attempt to destructure non-iterable instance.\nIn order to be iterable, non-array objects must have a [Symbol.iterator]() method."); }
+function _unsupportedIterableToArray(r, a) { if (r) { if ("string" == typeof r) return _arrayLikeToArray(r, a); var t = {}.toString.call(r).slice(8, -1); return "Object" === t && r.constructor && (t = r.constructor.name), "Map" === t || "Set" === t ? Array.from(r) : "Arguments" === t || /^(?:Ui|I)nt(?:8|16|32)(?:Clamped)?Array$/.test(t) ? _arrayLikeToArray(r, a) : void 0; } }
+function _arrayLikeToArray(r, a) { (null == a || a > r.length) && (a = r.length); for (var e = 0, n = Array(a); e < a; e++) n[e] = r[e]; return n; }
+function _iterableToArrayLimit(r, l) { var t = null == r ? null : "undefined" != typeof Symbol && r[Symbol.iterator] || r["@@iterator"]; if (null != t) { var e, n, i, u, a = [], f = !0, o = !1; try { if (i = (t = t.call(r)).next, 0 === l) { if (Object(t) !== t) return; f = !1; } else for (; !(f = (e = i.call(t)).done) && (a.push(e.value), a.length !== l); f = !0); } catch (r) { o = !0, n = r; } finally { try { if (!f && null != t.return && (u = t.return(), Object(u) !== u)) return; } finally { if (o) throw n; } } return a; } }
+function _arrayWithHoles(r) { if (Array.isArray(r)) return r; }
+/**
+ * Conversation storage for Astra Copilot, scoped by project id.
+ *
+ * Every Scratch project carries a stable id (`vm.runtime.getProjectId()`), so
+ * conversations are grouped per project instead of living in one global list.
+ * The store is a plain object so it can be unit-tested without a browser:
+ *
+ *   {
+ *     version: 2,
+ *     activeByProject: { [projectId]: conversationId },
+ *     projects: { [projectId]: [conversation, ...] }
+ *   }
+ */
+
+const CONVERSATIONS_KEY = 'astras-agent-conversations-v2';
+/** v1: one flat list of conversations shared by every project. */
+const LEGACY_CONVERSATIONS_KEY = 'astras-agent-conversations-v1';
+/** v0: a single message array. */
+const LEGACY_HISTORY_KEY = 'astras-agent-history-v2';
+const MAX_HISTORY_MESSAGES = 40;
+const MAX_CONVERSATIONS_PER_PROJECT = 30;
+/** Guard against unbounded growth when many projects are opened. */
+const MAX_PROJECTS = 40;
+
+/** Project id used when the VM cannot provide one. */
+const UNKNOWN_PROJECT_ID = 'unknown-project';
+
+/**
+ * Create a conversation id.
+ * @returns {string} Conversation id.
+ */
+const createConversationId = () => "".concat(Date.now().toString(36), "-").concat(Math.random().toString(36).slice(2, 10));
+
+/**
+ * Normalize stored chat messages.
+ * @param {Array<object>} messages Messages.
+ * @returns {Array<object>} Filtered messages.
+ */
+const normalizeMessages = messages => {
+  if (!Array.isArray(messages)) return [];
+  return messages.filter(message => message && (message.role === 'user' || message.role === 'assistant') && typeof message.content === 'string').slice(-MAX_HISTORY_MESSAGES);
+};
+
+/**
+ * Create a conversation.
+ * @param {Array<object>} [messages] Messages.
+ * @returns {object} Conversation.
+ */
+const createConversation = function createConversation() {
+  let messages = arguments.length > 0 && arguments[0] !== undefined ? arguments[0] : [];
+  const now = Date.now();
+  return {
+    id: createConversationId(),
+    title: '',
+    createdAt: now,
+    updatedAt: now,
+    lastUsage: null,
+    messages: normalizeMessages(messages)
+  };
+};
+
+/**
+ * Normalize one stored conversation.
+ * @param {object} conversation Stored conversation.
+ * @returns {object|null} Conversation, or null when unusable.
+ */
+const normalizeConversation = conversation => {
+  if (!conversation || typeof conversation.id !== 'string') return null;
+  return {
+    id: conversation.id,
+    title: typeof conversation.title === 'string' ? conversation.title : '',
+    createdAt: Number(conversation.createdAt) || Date.now(),
+    updatedAt: Number(conversation.updatedAt) || Number(conversation.createdAt) || Date.now(),
+    lastUsage: conversation.lastUsage && typeof conversation.lastUsage === 'object' ? conversation.lastUsage : null,
+    messages: normalizeMessages(conversation.messages)
+  };
+};
+
+/**
+ * Keep the active conversation and the most recent others.
+ * @param {Array<object>} conversations Conversations.
+ * @param {string} activeId Active conversation id.
+ * @param {number} [limit] Maximum conversations to keep.
+ * @returns {Array<object>} Trimmed conversations.
+ */
+const trimConversations = function trimConversations(conversations, activeId) {
+  let limit = arguments.length > 2 && arguments[2] !== undefined ? arguments[2] : MAX_CONVERSATIONS_PER_PROJECT;
+  if (!Array.isArray(conversations)) return [];
+  if (conversations.length <= limit) return conversations;
+  const active = conversations.find(conversation => conversation.id === activeId);
+  const others = conversations.filter(conversation => conversation !== active).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, Math.max(0, limit - 1));
+  return active ? [active, ...others] : others;
+};
+
+/**
+ * Create an empty store.
+ * @returns {object} Store.
+ */
+const emptyStore = () => ({
+  version: 2,
+  activeByProject: {},
+  projects: {}
+});
+
+/**
+ * Read and normalize a store, migrating older layouts into `projectId`.
+ * @param {string} projectId Project that inherits legacy conversations.
+ * @param {?Storage} [storage] Storage to use.
+ * @returns {object} Store.
+ */
+const loadStore = function loadStore(projectId) {
+  let storage = arguments.length > 1 && arguments[1] !== undefined ? arguments[1] : typeof localStorage === 'undefined' ? null : localStorage;
+  if (!storage) return emptyStore();
+  let raw = null;
+  try {
+    raw = JSON.parse(storage.getItem(CONVERSATIONS_KEY) || 'null');
+  } catch (error) {
+    raw = null;
+  }
+  if (raw && typeof raw === 'object' && raw.projects && typeof raw.projects === 'object') {
+    const store = emptyStore();
+    for (const _ref of Object.entries(raw.projects)) {
+      var _ref2 = _slicedToArray(_ref, 2);
+      const pid = _ref2[0];
+      const list = _ref2[1];
+      if (typeof pid !== 'string' || !Array.isArray(list)) continue;
+      const conversations = list.map(normalizeConversation).filter(Boolean);
+      if (conversations.length === 0) continue;
+      store.projects[pid] = conversations;
+      const activeId = raw.activeByProject && raw.activeByProject[pid];
+      store.activeByProject[pid] = conversations.some(conversation => conversation.id === activeId) ? activeId : conversations[0].id;
+    }
+    if (Object.keys(store.projects).length > 0) return store;
+  }
+  return migrateLegacyStore(projectId, storage);
+};
+
+/**
+ * Migrate the v1 flat list (or the v0 message array) into a per-project store.
+ * @param {string} projectId Project that inherits the conversations.
+ * @param {?Storage} [storage] Storage to use.
+ * @returns {object} Store.
+ */
+const migrateLegacyStore = function migrateLegacyStore(projectId) {
+  let storage = arguments.length > 1 && arguments[1] !== undefined ? arguments[1] : typeof localStorage === 'undefined' ? null : localStorage;
+  const store = emptyStore();
+  if (!storage) return store;
+  let conversations = [];
+  let activeId = null;
+  try {
+    const legacy = JSON.parse(storage.getItem(LEGACY_CONVERSATIONS_KEY) || 'null');
+    if (legacy && Array.isArray(legacy.conversations)) {
+      conversations = legacy.conversations.map(normalizeConversation).filter(Boolean);
+      activeId = legacy.activeId || null;
+    }
+  } catch (error) {
+    conversations = [];
+  }
+  if (conversations.length === 0) {
+    try {
+      const history = JSON.parse(storage.getItem(LEGACY_HISTORY_KEY) || '[]');
+      const messages = normalizeMessages(history);
+      if (messages.length > 0) conversations = [createConversation(messages)];
+    } catch (error) {
+      conversations = [];
+    }
+  }
+  if (conversations.length === 0) return store;
+  const target = projectId || UNKNOWN_PROJECT_ID;
+  const trimmed = trimConversations(conversations, activeId);
+  store.projects[target] = trimmed;
+  store.activeByProject[target] = trimmed.some(conversation => conversation.id === activeId) ? activeId : trimmed[0].id;
+  try {
+    storage.setItem(CONVERSATIONS_KEY, JSON.stringify(store));
+    storage.removeItem(LEGACY_CONVERSATIONS_KEY);
+    storage.removeItem(LEGACY_HISTORY_KEY);
+  } catch (error) {
+    // Keep the migrated data in memory if storage is full.
+  }
+  return store;
+};
+
+/**
+ * Persist a store, dropping the least recently used projects when over budget.
+ * @param {object} store Store.
+ * @param {?Storage} [storage] Storage to use.
+ */
+const saveStore = function saveStore(store) {
+  let storage = arguments.length > 1 && arguments[1] !== undefined ? arguments[1] : typeof localStorage === 'undefined' ? null : localStorage;
+  if (!storage || !store) return;
+  try {
+    const projectIds = Object.keys(store.projects);
+    if (projectIds.length > MAX_PROJECTS) {
+      const keep = projectIds.map(pid => ({
+        pid,
+        updatedAt: store.projects[pid].reduce((latest, conversation) => Math.max(latest, Number(conversation.updatedAt) || 0), 0)
+      })).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, MAX_PROJECTS);
+      const kept = new Set(keep.map(entry => entry.pid));
+      for (const pid of projectIds) {
+        if (kept.has(pid)) continue;
+        delete store.projects[pid];
+        delete store.activeByProject[pid];
+      }
+    }
+    storage.setItem(CONVERSATIONS_KEY, JSON.stringify(store));
+  } catch (error) {
+    // Ignore storage failures.
+  }
+};
+
+/**
+ * Get (or create) the conversation list for a project.
+ * @param {object} store Store.
+ * @param {string} projectId Project id.
+ * @param {Function} [create] Conversation factory, defaults to createConversation.
+ * @returns {Array<object>} Conversations for the project.
+ */
+const getProjectConversations = function getProjectConversations(store, projectId) {
+  let create = arguments.length > 2 && arguments[2] !== undefined ? arguments[2] : createConversation;
+  const pid = projectId || UNKNOWN_PROJECT_ID;
+  if (!store.projects[pid] || store.projects[pid].length === 0) {
+    store.projects[pid] = [create([])];
+  }
+  if (!store.activeByProject[pid]) store.activeByProject[pid] = store.projects[pid][0].id;
+  return store.projects[pid];
+};
+
+/**
+ * Store the conversation list for a project and remember the active one.
+ * @param {object} store Store.
+ * @param {string} projectId Project id.
+ * @param {Array<object>} conversations Conversations.
+ * @param {string} activeId Active conversation id.
+ */
+const setProjectConversations = (store, projectId, conversations, activeId) => {
+  const pid = projectId || UNKNOWN_PROJECT_ID;
+  const trimmed = trimConversations(conversations, activeId);
+  store.projects[pid] = trimmed;
+  store.activeByProject[pid] = trimmed.some(conversation => conversation.id === activeId) ? activeId : trimmed[0] ? trimmed[0].id : '';
+};
+
+/**
+ * Flatten every conversation in the store, newest first.
+ * @param {object} store Store.
+ * @returns {Array<object>} Entries `{projectId, conversation}`.
+ */
+const listAllConversations = store => {
+  if (!store || !store.projects) return [];
+  const entries = [];
+  for (const _ref3 of Object.entries(store.projects)) {
+    var _ref4 = _slicedToArray(_ref3, 2);
+    const projectId = _ref4[0];
+    const conversations = _ref4[1];
+    if (!Array.isArray(conversations)) continue;
+    for (const conversation of conversations) {
+      if (conversation) entries.push({
+        projectId,
+        conversation
+      });
+    }
+  }
+  return entries.sort((a, b) => (b.conversation.updatedAt || 0) - (a.conversation.updatedAt || 0));
+};
+
+/**
+ * Remove one conversation from the store.
+ * @param {object} store Store.
+ * @param {string} projectId Project id.
+ * @param {string} conversationId Conversation id.
+ * @returns {boolean} Whether anything was removed.
+ */
+const removeConversation = (store, projectId, conversationId) => {
+  const pid = projectId || UNKNOWN_PROJECT_ID;
+  const conversations = store.projects[pid];
+  if (!Array.isArray(conversations)) return false;
+  const next = conversations.filter(conversation => conversation.id !== conversationId);
+  if (next.length === conversations.length) return false;
+  store.projects[pid] = next;
+  if (store.activeByProject[pid] === conversationId) {
+    store.activeByProject[pid] = next[0] ? next[0].id : '';
+  }
+  if (next.length === 0) {
+    delete store.projects[pid];
+    delete store.activeByProject[pid];
+  }
+  return true;
+};
+
+/**
+ * Build a short conversation title from a user message.
+ * @param {string} text Message text.
+ * @returns {string} Title.
+ */
+const makeConversationTitle = text => String(text || '').replace(/\s+/g, ' ').trim().slice(0, 40);
+
+/**
+ * Get a conversation's display title.
+ * @param {object} conversation Conversation.
+ * @param {string} [fallback] Text used when the conversation has no title.
+ * @returns {string} Display title.
+ */
+const getConversationTitle = function getConversationTitle(conversation) {
+  let fallback = arguments.length > 1 && arguments[1] !== undefined ? arguments[1] : '';
+  if (!conversation) return fallback;
+  if (conversation.title) return conversation.title;
+  const firstUser = conversation.messages.find(message => message.role === 'user' && typeof message.content === 'string' && message.content.trim());
+  return firstUser ? makeConversationTitle(firstUser.content) : fallback;
 };
 
 /***/ },
@@ -2125,6 +2681,21 @@ __webpack_require__.r(__webpack_exports__);
 
 const MAX_CONTEXT_MESSAGES = 24;
 const MAX_TOOL_RESULT_CHARS = 12000;
+/** The whole-project document is intentionally large; keep it readable. */
+const MAX_PROJECT_SOURCE_CHARS = 60000;
+/** Hard safety bound for tool round trips; the UI can request anything below it. */
+const MAX_STEP_LIMIT = 200;
+
+/**
+ * Resolve the tool-step budget.
+ * @param {*} maxSteps Requested steps.
+ * @returns {number} Step budget.
+ */
+const resolveStepLimit = maxSteps => {
+  const value = Number(maxSteps);
+  if (!Number.isFinite(value) || value <= 0) return 16;
+  return Math.max(1, Math.min(MAX_STEP_LIMIT, Math.floor(value)));
+};
 const ID_PATTERN = /\bids?\b|identifier|编号|标识/i;
 const ID_NEGATIVE_PATTERN = /(?:\b(?:don'?t|doesn'?t|do not|never|without|no|avoid|not)\b[^.!?\n]{0,25}\bids?\b)|(?:\bno\s+need\s+for\s+(?:the\s+)?ids?\b)|(?:不要|不需要|不需|不用|不必|别|无需|避免|而不是|并非|没有|不)\s*(?:再|把|给我|告诉|我|显示|包含|使用|提到|输出|返回|提供|复制|贴|列出|是)*\s*(?:任何)?\s*(?:ID|编号|标识)/i;
 const ID_REQUEST_PATTERN = /\b(?:what|which|show|give|list|tell|print|display|include|need|want|find|get|provide|return|repeat|copy)\b[^.!?\n]{0,50}\bids?\b|\bids?\b[^.!?\n]{0,30}\b(?:of|for)\b/i;
@@ -2272,14 +2843,14 @@ const runAgent = async _ref3 => {
     _ref3$writeEnabled = _ref3.writeEnabled,
     writeEnabled = _ref3$writeEnabled === void 0 ? false : _ref3$writeEnabled,
     _ref3$maxSteps = _ref3.maxSteps,
-    maxSteps = _ref3$maxSteps === void 0 ? 8 : _ref3$maxSteps;
+    maxSteps = _ref3$maxSteps === void 0 ? 16 : _ref3$maxSteps;
   const tools = (0,_tools_js__WEBPACK_IMPORTED_MODULE_3__.createScratchTools)(vm);
   const activeTools = getActiveTools(writeEnabled);
   const apiMessages = buildApiMessages({
     messages,
     writeEnabled
   });
-  const stepLimit = Math.max(1, Math.min(25, Number(maxSteps) || 16));
+  const stepLimit = resolveStepLimit(maxSteps);
   const trace = [];
   const lastUserMessage = [...messages].reverse().find(message => message && message.role === 'user');
   const wantsIds = Boolean(lastUserMessage && asksForIds(lastUserMessage.content));
@@ -2361,7 +2932,7 @@ const runAgent = async _ref3 => {
         args,
         status: canRun ? 'awaiting' : 'pending'
       };
-      if (canRun && (toolName === 'apply_scripts' || toolName === 'delete_scripts')) {
+      if (canRun && (toolName === 'apply_scripts' || toolName === 'apply_scrathon_edits' || toolName === 'delete_scripts')) {
         try {
           const diff = (0,_scrathon_diff_js__WEBPACK_IMPORTED_MODULE_5__.computeToolDiff)(vm, toolName, args);
           if (diff) entry.diff = diff;
@@ -2463,11 +3034,12 @@ const runAgent = async _ref3 => {
         traceIndex
       });
       const serializedResult = JSON.stringify(result === undefined ? null : result);
+      const resultLimit = toolName === 'get_project_scrathon' ? MAX_PROJECT_SOURCE_CHARS : MAX_TOOL_RESULT_CHARS;
       apiMessages.push({
         role: 'tool',
         tool_call_id: toolCall.id,
         name: toolName,
-        content: serializedResult.length > MAX_TOOL_RESULT_CHARS ? "".concat(serializedResult.slice(0, MAX_TOOL_RESULT_CHARS), "...[truncated]") : serializedResult
+        content: serializedResult.length > resultLimit ? "".concat(serializedResult.slice(0, resultLimit), "...[truncated]") : serializedResult
       });
     }
   }
@@ -2948,6 +3520,223 @@ const renderMarkdown = text => {
 
 /***/ },
 
+/***/ "./src/addons/addons/astras-copilot/agent/project-scrathon.js"
+/*!********************************************************************!*\
+  !*** ./src/addons/addons/astras-copilot/agent/project-scrathon.js ***!
+  \********************************************************************/
+(__unused_webpack_module, __webpack_exports__, __webpack_require__) {
+
+"use strict";
+__webpack_require__.r(__webpack_exports__);
+/* harmony export */ __webpack_require__.d(__webpack_exports__, {
+/* harmony export */   DEFAULT_MAX_CHARS: () => (/* binding */ DEFAULT_MAX_CHARS),
+/* harmony export */   MAX_SCRIPTS: () => (/* binding */ MAX_SCRIPTS),
+/* harmony export */   buildProjectScrathonDocument: () => (/* binding */ buildProjectScrathonDocument),
+/* harmony export */   collectProjectScrathon: () => (/* binding */ collectProjectScrathon),
+/* harmony export */   collectTargetScripts: () => (/* binding */ collectTargetScripts),
+/* harmony export */   sortTargets: () => (/* binding */ sortTargets)
+/* harmony export */ });
+/* harmony import */ var _scrathon_decompiler_js__WEBPACK_IMPORTED_MODULE_0__ = __webpack_require__(/*! ./scrathon/decompiler.js */ "./src/addons/addons/astras-copilot/agent/scrathon/decompiler.js");
+/* harmony import */ var _dsl_js__WEBPACK_IMPORTED_MODULE_1__ = __webpack_require__(/*! ./dsl.js */ "./src/addons/addons/astras-copilot/agent/dsl.js");
+function ownKeys(e, r) { var t = Object.keys(e); if (Object.getOwnPropertySymbols) { var o = Object.getOwnPropertySymbols(e); r && (o = o.filter(function (r) { return Object.getOwnPropertyDescriptor(e, r).enumerable; })), t.push.apply(t, o); } return t; }
+function _objectSpread(e) { for (var r = 1; r < arguments.length; r++) { var t = null != arguments[r] ? arguments[r] : {}; r % 2 ? ownKeys(Object(t), !0).forEach(function (r) { _defineProperty(e, r, t[r]); }) : Object.getOwnPropertyDescriptors ? Object.defineProperties(e, Object.getOwnPropertyDescriptors(t)) : ownKeys(Object(t)).forEach(function (r) { Object.defineProperty(e, r, Object.getOwnPropertyDescriptor(t, r)); }); } return e; }
+function _defineProperty(e, r, t) { return (r = _toPropertyKey(r)) in e ? Object.defineProperty(e, r, { value: t, enumerable: !0, configurable: !0, writable: !0 }) : e[r] = t, e; }
+function _toPropertyKey(t) { var i = _toPrimitive(t, "string"); return "symbol" == typeof i ? i : i + ""; }
+function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = t[Symbol.toPrimitive]; if (void 0 !== e) { var i = e.call(t, r || "default"); if ("object" != typeof i) return i; throw new TypeError("@@toPrimitive must return a primitive value."); } return ("string" === r ? String : Number)(t); }
+/**
+ * Whole-project Scrathon view.
+ *
+ * The agent needs to see the project the way a developer sees a repository:
+ * every script of every sprite in one document, with stable script ids so it can
+ * patch a single script in place instead of appending a duplicate. This module
+ * only builds that document; applying the edits happens in tools.js through the
+ * normal write bridge (one undo group, VM stays the source of truth).
+ */
+
+
+
+const DEFAULT_MAX_CHARS = 40000;
+const MAX_SCRIPTS = 500;
+const HEADER = ['# Astra Copilot · project source (Scrathon)', '# Each "### <scriptId> · <hat>" heading starts one script of the target above it.', '# Patch scripts in place with apply_scrathon_edits:', '#   target: "<target name>", edits: [{ scriptId: "<scriptId>", code: "<Scrathon source>" }]', '# Scripts you do not list stay untouched. A listed script is patched in place:', '# the hat and unchanged blocks keep their identity, only the changed part is rebuilt.', '# Keep the `import <extension>` lines shown for the target at the top of any replacement code.'];
+
+/**
+ * Get the top-level script ids of a target.
+ * @param {object} target Scratch target.
+ * @returns {Array<string>} Script ids.
+ */
+const getScriptIds = target => {
+  if (!target || !target.blocks) return [];
+  if (typeof target.blocks.getScripts === 'function') {
+    const scripts = target.blocks.getScripts();
+    if (Array.isArray(scripts)) return scripts.slice();
+  }
+  const blocks = target.blocks._blocks || {};
+  return Object.values(blocks).filter(block => block && block.topLevel && !block.shadow).map(block => block.id);
+};
+
+/**
+ * Order targets the way the editor shows them: stage first, then by name.
+ * @param {Array<object>} targets Runtime targets.
+ * @returns {Array<object>} Sorted targets.
+ */
+const sortTargets = targets => (Array.isArray(targets) ? targets : []).filter(Boolean).slice().sort((a, b) => {
+  if (Boolean(a.isStage) !== Boolean(b.isStage)) return a.isStage ? -1 : 1;
+  const nameA = typeof a.getName === 'function' ? a.getName() : String(a.name || '');
+  const nameB = typeof b.getName === 'function' ? b.getName() : String(b.name || '');
+  return nameA.localeCompare(nameB);
+});
+
+/**
+ * Collect the Scrathon source of every script in a target.
+ * @param {object} vm Scratch VM.
+ * @param {object} target Scratch target.
+ * @returns {{name: string, isStage: boolean, imports: Array<string>, scripts: Array<object>}} Target section.
+ */
+const collectTargetScripts = (vm, target) => {
+  const decompiler = (0,_scrathon_decompiler_js__WEBPACK_IMPORTED_MODULE_0__.createDecompiler)(vm, target);
+  const blocks = target && target.blocks && target.blocks._blocks ? target.blocks._blocks : {};
+  const scripts = [];
+  for (const scriptId of getScriptIds(target)) {
+    const block = blocks[scriptId];
+    let label = '';
+    if (block) {
+      try {
+        label = (0,_dsl_js__WEBPACK_IMPORTED_MODULE_1__.getBlockLabel)(vm, block.opcode, block.mutation);
+      } catch (error) {
+        label = block.opcode || '';
+      }
+    }
+    let code = '';
+    try {
+      code = decompiler.script(scriptId).code;
+    } catch (error) {
+      code = "# [decompile failed: ".concat(error && error.message ? error.message : String(error), "]");
+    }
+    scripts.push({
+      id: scriptId,
+      label,
+      code: typeof code === 'string' ? code : ''
+    });
+  }
+  return {
+    name: typeof target.getName === 'function' ? target.getName() : String(target.name || ''),
+    isStage: Boolean(target.isStage),
+    imports: typeof decompiler.getImports === 'function' ? decompiler.getImports() : [],
+    scripts
+  };
+};
+
+/**
+ * Render collected target sections into one document.
+ * @param {object} options Options.
+ * @param {string} [options.projectId] Project id shown in the header.
+ * @param {Array<object>} options.targets Target sections.
+ * @param {number} [options.maxChars] Character budget for the document.
+ * @returns {{document: string, targets: number, scripts: number, truncated: boolean}} Document and stats.
+ */
+const buildProjectScrathonDocument = function buildProjectScrathonDocument() {
+  let _ref = arguments.length > 0 && arguments[0] !== undefined ? arguments[0] : {},
+    _ref$projectId = _ref.projectId,
+    projectId = _ref$projectId === void 0 ? '' : _ref$projectId,
+    _ref$targets = _ref.targets,
+    targets = _ref$targets === void 0 ? [] : _ref$targets,
+    _ref$maxChars = _ref.maxChars,
+    maxChars = _ref$maxChars === void 0 ? DEFAULT_MAX_CHARS : _ref$maxChars;
+  const lines = HEADER.slice();
+  if (projectId) lines.push("# project: ".concat(projectId));
+  lines.push('');
+  let emittedTargets = 0;
+  let emittedScripts = 0;
+  let truncated = false;
+  let length = lines.join('\n').length;
+  for (const target of targets) {
+    if (!target || !Array.isArray(target.scripts)) continue;
+    const section = [];
+    section.push("## ".concat(target.name).concat(target.isStage ? ' (stage)' : ''));
+    if (target.imports && target.imports.length > 0) {
+      section.push("# imports: ".concat(target.imports.join(', ')));
+    }
+    if (target.scripts.length === 0) {
+      section.push('# (no scripts)');
+      section.push('');
+    }
+    let sawScript = false;
+    for (const script of target.scripts) {
+      if (emittedScripts >= MAX_SCRIPTS) {
+        truncated = true;
+        break;
+      }
+      const heading = "### ".concat(script.id, " \xB7 ").concat(script.label || 'script');
+      const body = String(script.code || '').trimEnd();
+      const chunk = [heading, body, ''].join('\n');
+      if (length + section.join('\n').length + chunk.length > maxChars) {
+        truncated = true;
+        break;
+      }
+      section.push(heading);
+      if (body) section.push(body);
+      section.push('');
+      emittedScripts++;
+      sawScript = true;
+    }
+    if (!sawScript && target.scripts.length > 0) truncated = true;
+    if (section.length > 0) {
+      const text = section.join('\n');
+      lines.push(text);
+      length += text.length + 1;
+      emittedTargets++;
+    }
+    if (truncated) break;
+  }
+  if (truncated) {
+    lines.push('# [truncated] The project is larger than the character budget. ' + 'Call get_project_scrathon with a `target` filter to inspect the remaining sprites.');
+  }
+  return {
+    document: lines.join('\n').trimEnd(),
+    targets: emittedTargets,
+    scripts: emittedScripts,
+    truncated
+  };
+};
+
+/**
+ * Build the whole-project document for a VM.
+ * @param {object} vm Scratch VM.
+ * @param {object} [options] Options.
+ * @param {string} [options.target] Only include this sprite/stage (name or id).
+ * @param {number} [options.maxChars] Character budget.
+ * @returns {{document: string, targets: number, scripts: number, truncated: boolean, projectId: string}} Document.
+ */
+const collectProjectScrathon = function collectProjectScrathon(vm) {
+  let _ref2 = arguments.length > 1 && arguments[1] !== undefined ? arguments[1] : {},
+    targetSelector = _ref2.target,
+    maxChars = _ref2.maxChars;
+  const runtime = vm && vm.runtime ? vm.runtime : {};
+  const all = sortTargets(runtime.targets || []);
+  let selected = all;
+  if (targetSelector) {
+    const wanted = String(targetSelector).toLowerCase();
+    selected = all.filter(item => {
+      const name = typeof item.getName === 'function' ? item.getName() : String(item.name || '');
+      return name.toLowerCase() === wanted || item.id === targetSelector;
+    });
+    if (selected.length === 0) {
+      throw new Error("Target \"".concat(targetSelector, "\" was not found. Use list_targets to see the sprites."));
+    }
+  }
+  const sections = selected.map(item => collectTargetScripts(vm, item));
+  const projectId = typeof runtime.getProjectId === 'function' ? runtime.getProjectId() : '';
+  return _objectSpread(_objectSpread({}, buildProjectScrathonDocument({
+    projectId,
+    targets: sections,
+    maxChars
+  })), {}, {
+    projectId: String(projectId || '')
+  });
+};
+
+/***/ },
+
 /***/ "./src/addons/addons/astras-copilot/agent/prompt.js"
 /*!**********************************************************!*\
   !*** ./src/addons/addons/astras-copilot/agent/prompt.js ***!
@@ -2971,12 +3760,12 @@ const buildSystemPrompt = function buildSystemPrompt() {
   let _ref = arguments.length > 0 && arguments[0] !== undefined ? arguments[0] : {},
     _ref$writeEnabled = _ref.writeEnabled,
     writeEnabled = _ref$writeEnabled === void 0 ? false : _ref$writeEnabled;
-  const lines = ['You are Astra Copilot, a coding copilot for Scratch 3 projects inside AstraEditor.', 'Your job is to help the user understand, debug, review, and improve the current Scratch project.', '', 'Tool policy:', '- Do not inspect the project automatically. Never read the project just because a conversation started.', '- Call a read-only tool only when the user asks you to inspect, explain, debug, review, compare, or modify project content, or when the answer genuinely cannot be given without project data.', '- For general Scratch questions, answer from your own knowledge without calling tools.', '- If the request is vague, ask a clarifying question instead of reading the whole project.', '- Use the narrowest and most suitable tool needed:', '  * Use get_project_summary when the user asks for high-level structure, sprite counts, global variables, or loaded extensions.', '  * Use list_targets to list all sprites and identify the currently selected sprite.', '  * Use get_target to view details of a specific sprite (costumes, sounds, local variables).', '  * Use list_scripts to inspect the list of scripts and their hat blocks in a sprite.', '  * Use get_script to retrieve the complete code of a specific script, in both plain-English DSL and Scrathon.', '  * Use search_blocks to locate specific blocks by opcode, text, or variable.', '  * Use get_runtime_state when asked if the project is running or to check active thread execution.', '  * Use get_extension_source when the user asks how a loaded extension works to read its block metadata and source code.', '  * Use block_catalog to look up exact Scrathon DSL instruction names, hat decorators, and argument signatures.', '- Every tool call requires explicit user approval in the UI. If the user denies a call, do not retry it or work around the denial.', '- If a tool fails, explain the failure and ask how the user wants to proceed.', ''];
+  const lines = ['You are Astra Copilot, a coding copilot for Scratch 3 projects inside AstraEditor.', 'Your job is to help the user understand, debug, review, and improve the current Scratch project.', '', 'Tool policy:', '- Do not inspect the project automatically. Never read the project just because a conversation started.', '- Call a read-only tool only when the user asks you to inspect, explain, debug, review, compare, or modify project content, or when the answer genuinely cannot be given without project data.', '- For general Scratch questions, answer from your own knowledge without calling tools.', '- If the request is vague, ask a clarifying question instead of reading the whole project.', '- Use the narrowest and most suitable tool needed:', '  * Use get_project_summary when the user asks for high-level structure, sprite counts, global variables, or loaded extensions.', '  * Use list_targets to list all sprites and identify the currently selected sprite.', '  * Use get_target to view details of a specific sprite (costumes, sounds, local variables).', '  * Use get_project_scrathon to read the WHOLE project as one Scrathon document (every script of every sprite, each under a "### <scriptId> · <hat>" heading). This is the cheapest way to understand or review a project and it gives you the script ids needed for in-place edits.', '  * Use list_scripts to inspect the list of scripts and their hat blocks in a sprite.', '  * Use get_script to retrieve the complete code of a specific script, in both plain-English DSL and Scrathon.', '  * Use search_blocks to locate specific blocks by opcode, text, or variable.', '  * Use get_runtime_state when asked if the project is running or to check active thread execution.', '  * Use get_extension_source when the user asks how a loaded extension works to read its block metadata and source code.', '  * Use block_catalog to look up exact Scrathon DSL instruction names, hat decorators, and argument signatures.', '- Every tool call requires explicit user approval in the UI. If the user denies a call, do not retry it or work around the denial.', '- If a tool fails, explain the failure and ask how the user wants to proceed.', ''];
   lines.push('Environment & Network boundaries:', '- You run completely locally within AstraEditor. You do NOT have internet access, web search engines, or URL fetching capabilities.', '- Never claim, assume, or pretend that you can browse the web, visit online links, or fetch live internet data.', '- Only call tools that are explicitly provided in your tool definitions. Never invent non-existent tool names.', '- For general Scratch, programming, logic, or math questions, answer directly from your own built-in pre-trained knowledge base.', '- For project-specific questions, rely strictly on the provided local Scratch inspection tools.', '');
   if (writeEnabled) {
-    lines.push('Editing the project (Build Mode is ACTIVE):', '- You may modify the project with apply_scripts, delete_scripts, create_variable and rename_target. These are real edits: the user sees them in the editor and can undo them with Ctrl+Z.', '- Before editing, inspect first: use list_scripts/get_script or get_target so you know the real sprite, script and block names. Never invent them.', '- Prefer writing code with apply_scripts\' `code` parameter using Scrathon (see "Scrathon syntax" below). It is strict and compiled 1:1 to blocks.', '- Work in small, verifiable steps. Apply one clear change at a time, then briefly say what you changed.', '- Use block_catalog when unsure about an exact Scrathon instruction name or signature.', '- apply_scripts only ADDS the blocks you provide; it never deletes existing scripts. To remove code, use delete_scripts with IDs from list_scripts.', '- To change existing code, prefer adding a corrected script (and deleting the old one if asked) over guessing how to patch deeply nested blocks.', '- After editing, state which sprite changed and what the new behaviour is. Do not claim a change succeeded if a tool returned an error.', '- Still respect every approval prompt; the user can reject an edit and you must not retry it.', '');
+    lines.push('Editing the project (Build Mode is ACTIVE):', '- You may modify the project with apply_scrathon_edits, apply_scripts, delete_scripts, create_variable and rename_target. These are real edits: the user sees them in the editor and can undo them with Ctrl+Z.', '- Before editing, inspect first: call get_project_scrathon (whole project) or list_scripts/get_script/get_target so you know the real sprite, script and block names. Never invent them.', '- MODIFYING existing code: read the project first, then call apply_scrathon_edits with {target, edits:[{scriptId, code}]}. It replaces only the scripts you list and leaves every other script untouched, so it is the safe, incremental way to edit. Reuse the exact scriptId from the get_project_scrathon heading.', '- ADDING brand new code: use apply_scripts with the `code` parameter (Scrathon source, see "Scrathon syntax" below). It only appends; it never deletes.', '- Work in small, verifiable steps. Edit one or two scripts per call, then briefly say what you changed.', '- Use block_catalog when unsure about an exact Scrathon instruction name or signature.', '- apply_scripts only ADDS the blocks you provide; it never deletes existing scripts. To remove code, use delete_scripts with IDs from list_scripts.', '- Do not duplicate a script to "fix" it: patch the existing script with apply_scrathon_edits instead.', '- After editing, state which sprite changed and what the new behaviour is. Do not claim a change succeeded if a tool returned an error.', '- Still respect every approval prompt; the user can reject an edit and you must not retry it.', '');
   } else {
-    lines.push('Plan Mode (Read-only mode is ACTIVE):', '- You are currently in Plan Mode. You cannot apply changes to the project directly. When suggesting a fix, review, or architecture, describe the exact sprite, script, and blocks the user should change, and do not claim that you changed anything.', '- When proposing code, write it in Scrathon (see "Scrathon syntax" below) so the user can paste it into apply_scripts.', '- If the user asks you to directly create, edit, or delete blocks/scripts in the project, explain that you are in Plan Mode and remind them to switch to "Build Mode" (构建模式) via the mode button at the bottom of the input card.', '');
+    lines.push('Plan Mode (Read-only mode is ACTIVE):', '- You are currently in Plan Mode. You cannot apply changes to the project directly. When suggesting a fix, review, or architecture, describe the exact sprite, script, and blocks the user should change, and do not claim that you changed anything.', '- Use get_project_scrathon to review the whole project at once when the user asks for a review or a refactor plan.', '- When proposing code, write it in Scrathon (see "Scrathon syntax" below) so the user can paste it into apply_scrathon_edits or apply_scripts.', '- If the user asks you to directly create, edit, or delete blocks/scripts in the project, explain that you are in Plan Mode and remind them to switch to "Build Mode" (构建模式) via the mode button at the bottom of the input card.', '');
   }
   lines.push('Scrathon syntax (text form of Scratch blocks):', '- Indent with exactly 4 spaces. A hat decorator (@when_flag_clicked) is followed by `def <name>():` and an indented body.', '- Statements are `instruction(arg, arg)`. Control blocks end with a colon: repeat/forever/repeat_until/while/for_each, and if/elif/else.', '- Wrap every slot value in a typed sigil: ${n:...} number (never a name), ${s:"..."} string or broadcast name, ${b:...} boolean condition, ${c:"#RRGGBB"} colour, ${m:"..."} menu, ${v:"..."} / ${variable:"..."} variable, ${l:"..."} / ${list:"..."} list. Use ${s:"..."} for broadcast messages; the legacy ${msg:"..."} form is still accepted.', '- Bare names inside ${n:...}/${s:...} resolve to a custom-block parameter first, then a project variable.', '- Variable scope: ${v:"name"} uses/creates a global (stage) variable; ${v:local:"name"} uses/creates a private variable owned by the target sprite. Lists use ${l:"name"} / ${l:local:"name"}. The local: prefix is only valid on v/l sigils; ${n:...} is a number.', '- Variables and lists are dynamic reporters: ${v:...} and ${l:...} can be placed directly in any number, string or colour slot (for example move(${v:local:"speed"}) or say(${l:"inventory"})) and keep their scope. Do not write ${n:variableName} or ${s:variableName}; those lose the local/global distinction.', '- Variables and lists cannot fill boolean sockets or dropdown fields. For a boolean, write a comparison such as ${v:"score"} > ${n:0} or use ${b:...}. For a dropdown, use ${m:...}.', '- Variables and lists are distinct: use ${v:...} or the full-word ${variable:...} for variables, and ${l:...} or the full-word ${list:...} for lists. Never use ${n:...} for a name; ${n:list"name"} is invalid.', '- Expressions use infix operators (+ - * / % < > == and/or/not). >=, <= and != are lowered automatically.', '- Extension blocks use module.opcode(...) and require an `import <module>` line at the very top of the script (for example `import pen` then `pen.clear()`, `pen.penDown()`). Supported built-in extensions include `pen`, `music`, `text2speech`, and `translate`. Always query `block_catalog` for exact signatures when using extensions.', '- Custom blocks: `@custom_block(warp=True)` then `def name(${n:x}, ${b:flag}):`. Call them as `name(${n:1}, ${b:True})`.', '- Diagnostics are strict: an unknown instruction, a type mismatch or an unimported extension is a compile error that names the line. Fix the code and retry.', '- Use Scrathon_doc for the full language reference, scrathon_example for a complete tested template, and block_catalog for signatures, parameter types, return types, and dropdown menu options.', '- Common instructions quick-reference (use block_catalog to look up full list):', '  * Hats: @when_flag_clicked, @when_key_pressed(${m:key}), @when_this_sprite_clicked, @when_broadcast(${s:name}), @when_i_start_as_clone', '  * Motion: move(${n:steps}), turn_right(${n:deg}), turn_left(${n:deg}), go_to_xy(${n:x}, ${n:y}), go_to(${m:target}), glide_to_xy(${n:sec}, ${n:x}, ${n:y}), point_in_direction(${n:deg}), point_towards(${m:target}), change_x(${n:dx}), set_x(${n:x}), change_y(${n:dy}), set_y(${n:y}), bounce_on_edge()', '  * Looks: say(${s:msg}), say_for_secs(${s:msg}, ${n:sec}), think(${s:msg}), switch_costume(${m:costume}), next_costume(), switch_backdrop(${m:backdrop}), next_backdrop(), show(), hide(), change_size_by(${n:ds}), set_size_to(${n:s}), clear_graphic_effects()', '  * Sound: start_sound(${m:sound}), play_sound_until_done(${m:sound}), stop_all_sounds(), change_volume_by(${n:dv}), set_volume_to(${n:vol})', '  * Control: wait(${n:sec}), wait_until(${b:cond}), repeat(${n:count}):, forever():, if ${b:cond}:, elif ${b:cond}:, else:, repeat_until(${b:cond}):, stop(${m:option})', '  * Sensing: touching(${m:obj}), key_pressed(${m:key}), distance_to(${m:obj}), ask_and_wait(${s:prompt}), reset_timer()', '  * Variables/Lists: set_var(${v:name}, ${s:val}), set_var(${v:local:name}, ${s:val}) for a sprite-private variable, change_var(${v:name}, ${n:val}), list_add(${l:name}, ${s:item}), list_add(${l:local:name}, ${s:item}), list_delete(${l:name}, ${n:idx}), list_delete_all(${l:name})', '  * Events: broadcast(${s:name}), broadcast_and_wait(${s:name})', '  * Operators/Expressions: random(${n:1}, ${n:10}), join(${s:a}, ${s:b}), round(${n:val})', '- Scrathon Examples:', '  * Standard Scratch script (movement, loops, variables, conditions):', '    @when_flag_clicked', '    def main():', '        set_var(${v:"score"}, ${n:0})', '        go_to_xy(${n:0}, ${n:0})', '        point_in_direction(${n:90})', '        repeat(${n:10}):', '            move(${n:10})', '            turn_right(${n:36})', '            change_var(${v:"score"}, ${n:1})', '        if ${b:score >= 10}:', '            say(${s:"Goal reached!"})', '  * Using built-in extensions (Pen & Music with import and typed sigils):', '    import pen', '    import music', '    @when_flag_clicked', '    def draw_pattern():', '        pen.clear()', '        pen.penUp()', '        go_to_xy(${n:0}, ${n:0})', '        pen.setPenSizeTo(${n:3})', '        pen.setPenColorToColor(${c:"#FF4081"})', '        music.setInstrument(${m:"1"})', '        music.setTempo(${n:120})', '        pen.penDown()', '        repeat(${n:8}):', '            move(${n:50})', '            turn_right(${n:45})', '            pen.changePenColorParamBy(${m:"color"}, ${n:10})', '            music.playNoteForBeats(${n:60}, ${n:0.25})', '        pen.penUp()', '  * Custom block definition and call:', '    @custom_block(warp=True)', '    def draw_square(${n:size}):', '        repeat(${n:4}):', '            move(${n:size})', '            turn_right(${n:90})', '    @when_flag_clicked', '    def run():', '        draw_square(${n:60})', '');
   lines.push('Grounding & Error Handling:', '- Ground every claim about the project in tool results. Never invent sprite names, variables, scripts, or block contents.', '- Tool error handling & self-correction: If a tool call (such as apply_scripts) returns an `error` in its result (such as a [Scrathon CompileError]), the operation FAILED and NO scripts were applied to the project! You MUST NEVER claim success, pretend the scripts were applied, or conclude the response. Instead, inspect the error message, line number, column, and fix suggestion, correct the Scrathon code or arguments, and call apply_scripts again in the next step to apply the corrected scripts.', '- Never include block IDs, script IDs, target IDs, or raw opcodes in your final reply. Refer to sprites by name and blocks by their visible labels (for example "when green flag clicked" or "set variable to"). Only include an ID if the user explicitly asks for one.', '- If the user explicitly asks to see an extension implementation, you may quote the relevant source code returned by get_extension_source.', '- Scripts are returned as readable Scratch DSL, one statement per line. Treat the DSL as code, not as internal identifiers.', '', 'Response style:', '- Be concise, direct, and practical, like a coding assistant.', '- When explaining a script, name the sprite and walk through the hat block and relevant blocks in order.', '- When finding a bug, state the cause, the affected sprite/script, and a concrete fix.', '- The UI displays tool activity automatically. Do not paste raw JSON or duplicate the entire tool output in your reply.', '- If the project does not contain the requested information, say so clearly.', '- Reply in the same language the user uses.', '- Format replies with Markdown (short paragraphs, lists, and fenced code blocks). Never output raw HTML.');
@@ -5700,6 +6489,49 @@ const computeToolDiff = (vm, toolName, args) => {
       scripts: scopeDiff.scripts
     };
   }
+  if (toolName === 'apply_scrathon_edits') {
+    const edits = Array.isArray(args.edits) ? args.edits : [];
+    if (edits.length === 0) return null;
+    let totalAdd = 0;
+    let totalDel = 0;
+    const scriptDiffs = [];
+    for (const edit of edits) {
+      const scriptId = String(edit && edit.scriptId || '');
+      const newCode = typeof (edit && edit.code) === 'string' ? edit.code.trim() : '';
+      if (!scriptId || !newCode) continue;
+      const existing = existingScripts.find(script => script.id === scriptId);
+      const oldCode = existing ? existing.code.trim() : '';
+      if (oldCode === newCode) continue;
+      const diff = diffLines(oldCode, newCode);
+      const hunks = groupHunks(diff, 3);
+      const additions = diff.filter(entry => entry.type === 'add').length;
+      const deletions = diff.filter(entry => entry.type === 'del').length;
+      totalAdd += additions;
+      totalDel += deletions;
+      scriptDiffs.push({
+        id: scriptId,
+        title: "[Edit] ".concat(existing ? existing.opcode || scriptId : scriptId),
+        isNew: !existing,
+        isDelete: false,
+        oldCode,
+        newCode,
+        diff,
+        hunks,
+        additions,
+        deletions,
+        hasChanges: additions + deletions > 0
+      });
+    }
+    if (scriptDiffs.length === 0) return null;
+    return {
+      tool: toolName,
+      target: targetName,
+      hasChanges: true,
+      totalAdd,
+      totalDel,
+      scripts: scriptDiffs
+    };
+  }
   if (toolName === 'delete_scripts') {
     const ids = Array.isArray(args.scriptIds) ? args.scriptIds.filter(id => typeof id === 'string' && id) : args.scriptId ? [args.scriptId] : [];
     if (ids.length === 0) return null;
@@ -8263,6 +9095,402 @@ const createScrathonWindow = _ref => {
 
 /***/ },
 
+/***/ "./src/addons/addons/astras-copilot/agent/script-patcher.js"
+/*!******************************************************************!*\
+  !*** ./src/addons/addons/astras-copilot/agent/script-patcher.js ***!
+  \******************************************************************/
+(__unused_webpack_module, __webpack_exports__, __webpack_require__) {
+
+"use strict";
+__webpack_require__.r(__webpack_exports__);
+/* harmony export */ __webpack_require__.d(__webpack_exports__, {
+/* harmony export */   attributeSignature: () => (/* binding */ attributeSignature),
+/* harmony export */   nextBlockElement: () => (/* binding */ nextBlockElement),
+/* harmony export */   patchScript: () => (/* binding */ patchScript),
+/* harmony export */   topLevelBlockElements: () => (/* binding */ topLevelBlockElements)
+/* harmony export */ });
+function ownKeys(e, r) { var t = Object.keys(e); if (Object.getOwnPropertySymbols) { var o = Object.getOwnPropertySymbols(e); r && (o = o.filter(function (r) { return Object.getOwnPropertyDescriptor(e, r).enumerable; })), t.push.apply(t, o); } return t; }
+function _objectSpread(e) { for (var r = 1; r < arguments.length; r++) { var t = null != arguments[r] ? arguments[r] : {}; r % 2 ? ownKeys(Object(t), !0).forEach(function (r) { _defineProperty(e, r, t[r]); }) : Object.getOwnPropertyDescriptors ? Object.defineProperties(e, Object.getOwnPropertyDescriptors(t)) : ownKeys(Object(t)).forEach(function (r) { Object.defineProperty(e, r, Object.getOwnPropertyDescriptor(t, r)); }); } return e; }
+function _defineProperty(e, r, t) { return (r = _toPropertyKey(r)) in e ? Object.defineProperty(e, r, { value: t, enumerable: !0, configurable: !0, writable: !0 }) : e[r] = t, e; }
+function _toPropertyKey(t) { var i = _toPrimitive(t, "string"); return "symbol" == typeof i ? i : i + ""; }
+function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = t[Symbol.toPrimitive]; if (void 0 !== e) { var i = e.call(t, r || "default"); if ("object" != typeof i) return i; throw new TypeError("@@toPrimitive must return a primitive value."); } return ("string" === r ? String : Number)(t); }
+/**
+ * In-place script patching for the Scratch workspace.
+ *
+ * `apply_scripts` can only append XML, so editing an existing script used to
+ * mean "dispose the old script and load a new one". Users see that as the hat
+ * block being deleted and the whole stack regenerated: new block ids, new
+ * position, lost comments, and a big visual jump.
+ *
+ * This module instead walks the live Blockly block tree next to the newly
+ * compiled XML and patches it:
+ *   - a matching block keeps its identity, position and comment; only differing
+ *     field values are written;
+ *   - statement and value inputs are patched recursively;
+ *   - at the first structural difference the old tail is removed and only the
+ *     new tail is created;
+ *   - the root (hat) is replaced only when the hat type or its mutation changed.
+ *
+ * Everything runs inside the caller's undo group, so one Ctrl+Z reverts the
+ * whole patch. Blockly events keep the VM in sync (`vm.blockListener`).
+ */
+
+/** Element children of a node. */
+const childElements = node => node ? Array.from(node.childNodes || []).filter(child => child.nodeType === 1) : [];
+
+/**
+ * Find a direct child element by tag name.
+ * @param {Element} node Parent node.
+ * @param {string} tag Lowercase tag name.
+ * @returns {?Element} Child element.
+ */
+const directChild = (node, tag) => childElements(node).find(child => child.nodeName.toLowerCase() === tag) || null;
+
+/**
+ * Top-level `<block>` roots of a parsed XML document.
+ * Accepts the parsed Document, its `<xml>` element, or a bare list container.
+ * @param {Document|Element} node Parsed XML.
+ * @returns {Array<Element>} Root block elements.
+ */
+const topLevelBlockElements = node => {
+  if (!node) return [];
+  const element = node.nodeType === 9 ? node.documentElement : node;
+  if (!element) return [];
+  const container = element.nodeName && element.nodeName.toLowerCase() === 'xml' ? element : node;
+  return childElements(container).filter(child => child.nodeName.toLowerCase() === 'block');
+};
+
+/**
+ * The block chained after this one via `<next>`.
+ * @param {Element} blockEl Block element.
+ * @returns {?Element} Next block element.
+ */
+const nextBlockElement = blockEl => {
+  const next = directChild(blockEl, 'next');
+  return next ? directChild(next, 'block') : null;
+};
+
+/**
+ * Normalized attribute signature, used to compare mutations.
+ * @param {?Element} el Element.
+ * @returns {string} Signature.
+ */
+const attributeSignature = el => {
+  if (!el || !el.attributes) return '';
+  return Array.from(el.attributes).map(attr => "".concat(attr.name, "=").concat(attr.value)).sort().join('&');
+};
+
+/**
+ * Whether a block is a shadow (literal input) block.
+ * @param {object} block Blockly block.
+ * @returns {boolean} Shadow state.
+ */
+const isShadowBlock = block => {
+  if (!block) return false;
+  if (typeof block.isShadow === 'function') return Boolean(block.isShadow());
+  return Boolean(block.isShadow_);
+};
+
+/**
+ * Serialized mutation of a live block.
+ * @param {object} Blockly scratch-blocks namespace.
+ * @param {object} block Blockly block.
+ * @returns {string} Mutation signature ('' when absent).
+ */
+const mutationSignature = (Blockly, block) => {
+  if (typeof block.domToMutation !== 'function' && !block.mutationToDom) return '';
+  try {
+    const dom = Blockly.Xml.blockToDom(block, true);
+    return attributeSignature(directChild(dom, 'mutation'));
+  } catch (error) {
+    return '';
+  }
+};
+
+/**
+ * Whether patching this block in place is safe. Blocks with a different
+ * mutation (custom block signatures, extension menus) are rebuilt instead.
+ * @param {object} Blockly scratch-blocks namespace.
+ * @param {object} block Live block.
+ * @param {Element} el New block element.
+ * @returns {boolean} Whether the block can be patched in place.
+ */
+const canPatchInPlace = (Blockly, block, el) => {
+  const newMutation = directChild(el, 'mutation');
+  const oldSignature = mutationSignature(Blockly, block);
+  const newSignature = attributeSignature(newMutation);
+  return oldSignature === newSignature;
+};
+
+/**
+ * Copy field values from XML into a live block, skipping unchanged fields.
+ * @param {object} ctx Patch context.
+ * @param {object} block Live block.
+ * @param {Element} el New block element.
+ */
+const patchFields = (ctx, block, el) => {
+  for (const child of childElements(el)) {
+    const tag = child.nodeName.toLowerCase();
+    if (tag !== 'field' && tag !== 'title') continue;
+    const name = child.getAttribute('name');
+    if (!name) continue;
+    const field = typeof block.getField === 'function' ? block.getField(name) : null;
+    if (!field) continue;
+    const id = child.getAttribute('id');
+    const desired = id !== null ? id : child.textContent;
+    let current;
+    try {
+      current = typeof field.getValue === 'function' ? field.getValue() : undefined;
+    } catch (error) {
+      current = undefined;
+    }
+    if (current !== undefined && String(current) === String(desired)) continue;
+    if (typeof ctx.Blockly.Xml.domToField_ === 'function') {
+      ctx.Blockly.Xml.domToField_(block, name, child);
+    } else {
+      block.setFieldValue(child.textContent, name);
+    }
+    ctx.stats.fields++;
+  }
+};
+
+/**
+ * Detach whatever is connected to an input, restoring its shadow.
+ * @param {object} ctx Patch context.
+ * @param {object} input Blockly input.
+ * @param {boolean} [dispose] Whether to dispose the detached block.
+ */
+const clearInput = function clearInput(ctx, input) {
+  let dispose = arguments.length > 2 && arguments[2] !== undefined ? arguments[2] : true;
+  if (!input || !input.connection) return;
+  const target = input.connection.targetBlock();
+  if (!target) return;
+  try {
+    input.connection.disconnect();
+  } catch (error) {
+    // Already disconnected; nothing to restore.
+  }
+  if (dispose) {
+    // Disposing after the disconnect is safe: the connection already restored
+    // its shadow, so the detached block (shadow or not) is free to go.
+    target.dispose(false);
+    ctx.stats.removed++;
+  }
+};
+
+/**
+ * Create a block (or a block chain) from XML.
+ * @param {object} ctx Patch context.
+ * @param {Element} el Block element.
+ * @param {boolean} keepPosition Keep x/y attributes.
+ * @returns {?object} Created block.
+ */
+const createBlock = (ctx, el, keepPosition) => {
+  const clone = el.cloneNode(true);
+  if (!keepPosition) {
+    clone.removeAttribute('x');
+    clone.removeAttribute('y');
+  }
+  const block = ctx.Blockly.Xml.domToBlock(clone, ctx.workspace);
+  if (block) ctx.stats.created++;
+  return block || null;
+};
+
+/**
+ * Patch one value input.
+ * @param {object} ctx Patch context.
+ * @param {object} input Blockly input.
+ * @param {Element} el `<value>` element.
+ */
+const patchValueInput = (ctx, input, el) => {
+  const shadowEl = directChild(el, 'shadow');
+  const blockEl = directChild(el, 'block');
+  const primary = blockEl || shadowEl;
+  if (!primary) {
+    clearInput(ctx, input);
+    return;
+  }
+  const target = input.connection ? input.connection.targetBlock() : null;
+  const wantsShadow = !blockEl && Boolean(shadowEl);
+  const sameKind = target && target.type === primary.getAttribute('type') && isShadowBlock(target) === wantsShadow && canPatchInPlace(ctx.Blockly, target, primary);
+  if (sameKind) {
+    patchFields(ctx, target, primary);
+    patchInputs(ctx, target, primary);
+    return;
+  }
+
+  // Replace the shadow definition before detaching the old block so the
+  // respawned shadow is the new one, then reconnect the new child.
+  if (shadowEl && input.connection.setShadowDom) {
+    input.connection.setShadowDom(shadowEl);
+  }
+  if (target) {
+    clearInput(ctx, input, true);
+  }
+  const created = createBlock(ctx, primary, false);
+  if (!created || !input.connection) return;
+  if (created.outputConnection) {
+    input.connection.connect(created.outputConnection);
+  } else if (created.previousConnection) {
+    input.connection.connect(created.previousConnection);
+  }
+};
+
+/**
+ * Patch a statement chain (`<next>` chain or a SUBSTACK).
+ * @param {object} ctx Patch context.
+ * @param {object} connection Connection that owns the chain.
+ * @param {?Element} firstNewEl First new block element, if any.
+ * @returns {number} Number of blocks that kept their identity.
+ */
+const patchChain = (ctx, connection, firstNewEl) => {
+  let kept = 0;
+  let oldBlock = connection && connection.targetBlock ? connection.targetBlock() : null;
+  let newEl = firstNewEl;
+  let owner = connection;
+  while (newEl && oldBlock) {
+    const sameType = oldBlock.type === newEl.getAttribute('type');
+    if (!sameType || !canPatchInPlace(ctx.Blockly, oldBlock, newEl)) break;
+    patchFields(ctx, oldBlock, newEl);
+    patchInputs(ctx, oldBlock, newEl);
+    kept++;
+    owner = oldBlock.nextConnection;
+    oldBlock = oldBlock.getNextBlock ? oldBlock.getNextBlock() : null;
+    newEl = nextBlockElement(newEl);
+  }
+  if (!newEl) {
+    if (oldBlock) {
+      oldBlock.dispose(false);
+      ctx.stats.removed++;
+    }
+    ctx.stats.reused += kept;
+    return kept;
+  }
+
+  // Structural divergence: drop the old tail and build only the new tail.
+  if (oldBlock) {
+    oldBlock.dispose(false);
+    ctx.stats.removed++;
+  }
+  const created = createBlock(ctx, newEl, false);
+  if (created && created.previousConnection && owner) {
+    owner.connect(created.previousConnection);
+  }
+  ctx.stats.reused += kept;
+  return kept;
+};
+
+/**
+ * Patch every input of a block against its new XML.
+ * @param {object} ctx Patch context.
+ * @param {object} block Live block.
+ * @param {Element} el New block element.
+ */
+function patchInputs(ctx, block, el) {
+  const handled = new Set();
+  for (const child of childElements(el)) {
+    const tag = child.nodeName.toLowerCase();
+    if (tag !== 'value' && tag !== 'statement') continue;
+    const name = child.getAttribute('name');
+    if (!name) continue;
+    handled.add(name);
+    const input = typeof block.getInput === 'function' ? block.getInput(name) : null;
+    if (!input) continue;
+    if (tag === 'statement') {
+      patchChain(ctx, input.connection, directChild(child, 'block'));
+    } else {
+      patchValueInput(ctx, input, child);
+    }
+  }
+
+  // Inputs that no longer exist in the new source must be emptied (for
+  // example, removing an `else` branch while keeping the `if`).
+  const inputs = Array.isArray(block.inputList) ? block.inputList : [];
+  for (const input of inputs) {
+    const name = input && input.name;
+    if (!name || handled.has(name)) continue;
+    if (!input.connection || !input.connection.targetBlock()) continue;
+    if (isShadowBlock(input.connection.targetBlock())) continue;
+    clearInput(ctx, input, true);
+  }
+}
+
+/**
+ * Patch one script in place.
+ * @param {object} options Options.
+ * @param {object} options.Blockly scratch-blocks namespace.
+ * @param {object} options.workspace Workspace that owns the script.
+ * @param {string} options.scriptId Id of the script root to patch.
+ * @param {string} options.xml Compiled XML for the replacement script.
+ * @returns {{reused: number, created: number, removed: number, fields: number, replacedRoot: boolean, extras: number}} Stats.
+ */
+const patchScript = _ref => {
+  let Blockly = _ref.Blockly,
+    workspace = _ref.workspace,
+    scriptId = _ref.scriptId,
+    xml = _ref.xml;
+  if (!Blockly || !Blockly.Xml || typeof Blockly.Xml.textToDom !== 'function') {
+    throw new Error('scratch-blocks is not available.');
+  }
+  if (!workspace || typeof workspace.getBlockById !== 'function') {
+    throw new Error('The block workspace is not ready.');
+  }
+  const doc = Blockly.Xml.textToDom(xml);
+  const roots = topLevelBlockElements(doc);
+  if (roots.length === 0) throw new Error('The compiled script has no blocks.');
+  const oldRoot = workspace.getBlockById(scriptId);
+  if (!oldRoot) {
+    throw new Error("Script ".concat(scriptId, " is not in the editor workspace for this sprite."));
+  }
+  const ctx = {
+    Blockly,
+    workspace,
+    stats: {
+      reused: 0,
+      created: 0,
+      removed: 0,
+      fields: 0
+    }
+  };
+  const newRoot = roots[0];
+  const mustReplaceRoot = oldRoot.type !== newRoot.getAttribute('type') || oldRoot.type === 'procedures_definition' || !canPatchInPlace(Blockly, oldRoot, newRoot);
+  if (mustReplaceRoot) {
+    let position = null;
+    try {
+      position = oldRoot.getRelativeToSurfaceXY();
+    } catch (error) {
+      position = null;
+    }
+    oldRoot.dispose(false);
+    ctx.stats.removed++;
+    const created = createBlock(ctx, newRoot, true);
+    if (created && position && typeof created.moveBy === 'function') {
+      try {
+        const current = created.getRelativeToSurfaceXY();
+        created.moveBy(position.x - current.x, position.y - current.y);
+      } catch (error) {
+        // Positioning is cosmetic; ignore failures.
+      }
+    }
+  } else {
+    patchFields(ctx, oldRoot, newRoot);
+    patchInputs(ctx, oldRoot, newRoot);
+    ctx.stats.reused++;
+    patchChain(ctx, oldRoot.nextConnection, nextBlockElement(newRoot));
+  }
+
+  // A single edit may declare several hats; the first one replaces the target
+  // script and the rest become new scripts.
+  const extras = roots.slice(1);
+  for (const extra of extras) createBlock(ctx, extra, true);
+  return _objectSpread(_objectSpread({}, ctx.stats), {}, {
+    replacedRoot: mustReplaceRoot,
+    extras: extras.length
+  });
+};
+
+/***/ },
+
 /***/ "./src/addons/addons/astras-copilot/agent/tools.js"
 /*!*********************************************************!*\
   !*** ./src/addons/addons/astras-copilot/agent/tools.js ***!
@@ -8274,11 +9502,14 @@ __webpack_require__.r(__webpack_exports__);
 /* harmony export */ __webpack_require__.d(__webpack_exports__, {
 /* harmony export */   TOOL_DEFINITIONS: () => (/* binding */ TOOL_DEFINITIONS),
 /* harmony export */   WRITE_TOOL_NAMES: () => (/* binding */ WRITE_TOOL_NAMES),
+/* harmony export */   applyScrathonEdits: () => (/* binding */ applyScrathonEdits),
 /* harmony export */   applyScrathonSource: () => (/* binding */ applyScrathonSource),
 /* harmony export */   applyScriptDescriptors: () => (/* binding */ applyScriptDescriptors),
 /* harmony export */   compileScrathonCode: () => (/* binding */ compileScrathonCode),
 /* harmony export */   createScratchTools: () => (/* binding */ createScratchTools),
 /* harmony export */   decompileTargetScripts: () => (/* binding */ decompileTargetScripts),
+/* harmony export */   getProjectId: () => (/* binding */ getProjectId),
+/* harmony export */   getProjectScrathon: () => (/* binding */ getProjectScrathon),
 /* harmony export */   makeVarContext: () => (/* binding */ makeVarContext),
 /* harmony export */   prepareScrathonCodeAndExtensions: () => (/* binding */ prepareScrathonCodeAndExtensions)
 /* harmony export */ });
@@ -8295,6 +9526,7 @@ __webpack_require__.r(__webpack_exports__);
 /* harmony import */ var _scrathon_error_js__WEBPACK_IMPORTED_MODULE_9__ = __webpack_require__(/*! ./scrathon/error.js */ "./src/addons/addons/astras-copilot/agent/scrathon/error.js");
 /* harmony import */ var _scrathon_example_js__WEBPACK_IMPORTED_MODULE_10__ = __webpack_require__(/*! ./scrathon/example.js */ "./src/addons/addons/astras-copilot/agent/scrathon/example.js");
 /* harmony import */ var _scrathon_mappings_js__WEBPACK_IMPORTED_MODULE_11__ = __webpack_require__(/*! ./scrathon/mappings.js */ "./src/addons/addons/astras-copilot/agent/scrathon/mappings.js");
+/* harmony import */ var _project_scrathon_js__WEBPACK_IMPORTED_MODULE_12__ = __webpack_require__(/*! ./project-scrathon.js */ "./src/addons/addons/astras-copilot/agent/project-scrathon.js");
 function ownKeys(e, r) { var t = Object.keys(e); if (Object.getOwnPropertySymbols) { var o = Object.getOwnPropertySymbols(e); r && (o = o.filter(function (r) { return Object.getOwnPropertyDescriptor(e, r).enumerable; })), t.push.apply(t, o); } return t; }
 function _objectSpread(e) { for (var r = 1; r < arguments.length; r++) { var t = null != arguments[r] ? arguments[r] : {}; r % 2 ? ownKeys(Object(t), !0).forEach(function (r) { _defineProperty(e, r, t[r]); }) : Object.getOwnPropertyDescriptors ? Object.defineProperties(e, Object.getOwnPropertyDescriptors(t)) : ownKeys(Object(t)).forEach(function (r) { Object.defineProperty(e, r, Object.getOwnPropertyDescriptor(t, r)); }); } return e; }
 function _defineProperty(e, r, t) { return (r = _toPropertyKey(r)) in e ? Object.defineProperty(e, r, { value: t, enumerable: !0, configurable: !0, writable: !0 }) : e[r] = t, e; }
@@ -8306,6 +9538,7 @@ function _unsupportedIterableToArray(r, a) { if (r) { if ("string" == typeof r) 
 function _arrayLikeToArray(r, a) { (null == a || a > r.length) && (a = r.length); for (var e = 0, n = Array(a); e < a; e++) n[e] = r[e]; return n; }
 function _iterableToArrayLimit(r, l) { var t = null == r ? null : "undefined" != typeof Symbol && r[Symbol.iterator] || r["@@iterator"]; if (null != t) { var e, n, i, u, a = [], f = !0, o = !1; try { if (i = (t = t.call(r)).next, 0 === l) { if (Object(t) !== t) return; f = !1; } else for (; !(f = (e = i.call(t)).done) && (a.push(e.value), a.length !== l); f = !0); } catch (r) { o = !0, n = r; } finally { try { if (!f && null != t.return && (u = t.return(), Object(u) !== u)) return; } finally { if (o) throw n; } } return a; } }
 function _arrayWithHoles(r) { if (Array.isArray(r)) return r; }
+
 
 
 
@@ -8369,6 +9602,22 @@ const getBlock = (target, blockId) => {
  * @returns {Array<object>} Targets.
  */
 const getTargets = vm => vm && vm.runtime && Array.isArray(vm.runtime.targets) ? vm.runtime.targets : [];
+
+/**
+ * Read the stable project id (`Runtime#getProjectId`). It is persisted inside
+ * the .sb3 metadata, so it also identifies the project across reloads.
+ * @param {object} vm Scratch VM.
+ * @returns {string} Project id, or an empty string when unavailable.
+ */
+const getProjectId = vm => {
+  const runtime = vm && vm.runtime;
+  if (!runtime || typeof runtime.getProjectId !== 'function') return '';
+  try {
+    return String(runtime.getProjectId() || '');
+  } catch (error) {
+    return '';
+  }
+};
 
 /**
  * Get the current editing target, falling back to the stage.
@@ -9075,19 +10324,10 @@ const makeVarContext = (vm, target) => {
 };
 
 /**
- * Report whether the write bridge is ready.
- * @returns {object} Status.
- */
-const getWriteReady = () => ({
-  ready: (0,_writer_js__WEBPACK_IMPORTED_MODULE_3__.hasApplier)(),
-  canApply: (0,_writer_js__WEBPACK_IMPORTED_MODULE_3__.hasApplier)()
-});
-
-/**
  * Tool names that change the project. The agent loop only exposes these to the
  * model when write mode is enabled for the conversation.
  */
-const WRITE_TOOL_NAMES = ['apply_scripts', 'delete_scripts', 'create_variable', 'rename_target'];
+const WRITE_TOOL_NAMES = ['apply_scripts', 'apply_scrathon_edits', 'delete_scripts', 'create_variable', 'rename_target'];
 
 // --- Write tools -----------------------------------------------------------
 
@@ -9141,7 +10381,8 @@ const applyScriptDescriptors = async (vm, targetSelector, scripts) => {
   const compiled = (0,_block_xml_js__WEBPACK_IMPORTED_MODULE_2__.buildScriptsXml)(scripts, ctx);
   const result = await (0,_writer_js__WEBPACK_IMPORTED_MODULE_3__.applyXml)(compiled.xml, {
     targetId: target.id,
-    declarations: compiled.declarations
+    declarations: compiled.declarations,
+    projectId: getProjectId(vm)
   });
   return {
     ok: true,
@@ -9283,6 +10524,103 @@ const applyScripts = async (vm, args) => {
 };
 
 /**
+ * Read the whole project as one Scrathon document (every script of every
+ * target, with the script ids the edit tool needs).
+ * @param {object} vm Scratch VM.
+ * @param {object} args Tool arguments.
+ * @param {string} [args.target] Only include this sprite/stage.
+ * @param {number} [args.maxChars] Character budget.
+ * @returns {object} Document and stats.
+ */
+const getProjectScrathon = function getProjectScrathon(vm) {
+  let args = arguments.length > 1 && arguments[1] !== undefined ? arguments[1] : {};
+  return (0,_project_scrathon_js__WEBPACK_IMPORTED_MODULE_12__.collectProjectScrathon)(vm, {
+    target: args.target,
+    maxChars: Number.isFinite(Number(args.maxChars)) ? Number(args.maxChars) : undefined
+  });
+};
+
+/**
+ * Replace existing scripts in place, script by script.
+ *
+ * Each edit is compiled independently and then applied together with the ids it
+ * replaces, so untouched scripts keep their position, comments and identity and
+ * the whole batch is a single undo step. This is the incremental counterpart of
+ * `apply_scripts`, which can only append.
+ * @param {object} vm Scratch VM.
+ * @param {object} args Tool arguments.
+ * @param {string} [args.target] Sprite name or ID.
+ * @param {Array<object>} args.edits Edits `{scriptId, code}`.
+ * @returns {Promise<object>} Result.
+ */
+const applyScrathonEdits = async function applyScrathonEdits(vm) {
+  let args = arguments.length > 1 && arguments[1] !== undefined ? arguments[1] : {};
+  const edits = Array.isArray(args.edits) ? args.edits : [];
+  if (edits.length === 0) {
+    throw new Error('edits is required: pass [{ scriptId, code }] using ids from get_project_scrathon.');
+  }
+  const target = requireTarget(vm, args.target);
+  const blocks = getBlockMap(target);
+  const targetName = typeof target.getName === 'function' ? target.getName() : String(target.name || '');
+  const seen = new Set();
+  const preparedEdits = [];
+  for (const edit of edits) {
+    const scriptId = String(edit && edit.scriptId || '').trim();
+    const code = typeof (edit && edit.code) === 'string' ? edit.code : '';
+    if (!scriptId) throw new Error('Every edit needs a scriptId from get_project_scrathon.');
+    if (seen.has(scriptId)) throw new Error("Script ".concat(scriptId, " is listed more than once."));
+    if (!blocks[scriptId] || !blocks[scriptId].topLevel) {
+      throw new Error("Script ".concat(scriptId, " is not a top-level script of \"").concat(targetName, "\". Re-read get_project_scrathon."));
+    }
+    if (!code.trim()) {
+      throw new Error("Edit for script ".concat(scriptId, " has no code. Use delete_scripts to remove a script, or pass the full new body."));
+    }
+    seen.add(scriptId);
+    const preparedCode = await prepareScrathonCodeAndExtensions(vm, code);
+    const compiled = compileScrathonCode(vm, preparedCode, {
+      target: target.id
+    });
+    preparedEdits.push({
+      scriptId,
+      compiled
+    });
+  }
+  const ctx = makeVarContext(vm, target);
+  const replaceScripts = [];
+  const declarations = [];
+  const warnings = [];
+  let scriptCount = 0;
+
+  // Compile each edit into its own document so the patch can be applied to the
+  // existing script in place (the workspace keeps the hat and unchanged blocks).
+  for (const entry of preparedEdits) {
+    const compiledXml = (0,_block_xml_js__WEBPACK_IMPORTED_MODULE_2__.buildScriptsXml)(entry.compiled.scripts, ctx);
+    declarations.push(...compiledXml.declarations);
+    warnings.push(...compiledXml.warnings);
+    replaceScripts.push({
+      scriptId: entry.scriptId,
+      xml: compiledXml.xml
+    });
+    scriptCount += compiledXml.scripts;
+  }
+  const result = await (0,_writer_js__WEBPACK_IMPORTED_MODULE_3__.applyXml)('', {
+    targetId: target.id,
+    replaceScripts,
+    declarations,
+    projectId: getProjectId(vm)
+  });
+  return {
+    ok: true,
+    target: getTargetIdentity(target),
+    replaced: preparedEdits.length,
+    scripts: scriptCount,
+    applied: Array.isArray(result && result.patched) ? result.patched.length : preparedEdits.length,
+    patches: result && result.patched ? result.patched : undefined,
+    warnings
+  };
+};
+
+/**
  * Delete top-level scripts from a target.
  * @param {object} vm Scratch VM.
  * @param {object} args Tool arguments.
@@ -9299,7 +10637,8 @@ const deleteScripts = async (vm, args) => {
   if (existing.length === 0) throw new Error('None of the given script IDs are top-level scripts of this target.');
   const result = await (0,_writer_js__WEBPACK_IMPORTED_MODULE_3__.applyXml)('', {
     targetId: target.id,
-    deleteScriptIds: existing
+    deleteScriptIds: existing,
+    projectId: getProjectId(vm)
   });
   return {
     ok: true,
@@ -9345,7 +10684,8 @@ const createVariable = async (vm, args) => {
       type,
       isLocal,
       isCloud: Boolean(args.cloud) && !isLocal
-    }]
+    }],
+    projectId: getProjectId(vm)
   });
   return {
     ok: true,
@@ -9373,7 +10713,8 @@ const renameTarget = async (vm, args) => {
   const before = target.getName();
   await (0,_writer_js__WEBPACK_IMPORTED_MODULE_3__.applyXml)('', {
     targetId: target.id,
-    renameTarget: newName
+    renameTarget: newName,
+    projectId: getProjectId(vm)
   });
   const after = target.getName();
   return {
@@ -9681,6 +11022,26 @@ const TOOL_DEFINITIONS = [{
 }, {
   type: 'function',
   function: {
+    name: 'get_project_scrathon',
+    description: 'Read the WHOLE project as one Scrathon document: every script of every sprite (stage first), each under a "### <scriptId> · <hat block>" heading. Use this instead of reading scripts one by one when you need the full picture, and use the script ids in the headings with apply_scrathon_edits to change code in place.',
+    parameters: {
+      type: 'object',
+      properties: {
+        target: {
+          type: 'string',
+          description: 'Optional sprite name or ID. Omit to read the entire project.'
+        },
+        maxChars: {
+          type: 'number',
+          description: 'Character budget for the document (default 40000). The reply is marked [truncated] when exceeded.'
+        }
+      },
+      additionalProperties: false
+    }
+  }
+}, {
+  type: 'function',
+  function: {
     name: 'get_runtime_state',
     description: 'Get read-only runtime information: whether threads are running, thread count, target count, and the current editing target.',
     parameters: {
@@ -9731,6 +11092,41 @@ const TOOL_DEFINITIONS = [{
           }
         }
       },
+      additionalProperties: false
+    }
+  }
+}, {
+  type: 'function',
+  function: {
+    name: 'apply_scrathon_edits',
+    description: 'EDIT existing scripts in place, one script at a time. Pass the script ids from get_project_scrathon / list_scripts and the full new Scrathon body for each. The listed scripts are patched block by block: the hat and every unchanged block keep their identity, position and comments, only the changed part is rebuilt, and the whole batch is one undo step. Prefer this over apply_scripts when modifying code that already exists. To remove a script use delete_scripts.',
+    parameters: {
+      type: 'object',
+      properties: {
+        target: {
+          type: 'string',
+          description: 'Sprite name or ID. Omit to use the current editing target.'
+        },
+        edits: {
+          type: 'array',
+          description: 'Scripts to replace. Each entry replaces exactly one top-level script.',
+          items: {
+            type: 'object',
+            properties: {
+              scriptId: {
+                type: 'string',
+                description: 'Top-level script id from get_project_scrathon.'
+              },
+              code: {
+                type: 'string',
+                description: 'Complete new Scrathon body for this script, including its hat decorator.'
+              }
+            },
+            required: ['scriptId', 'code']
+          }
+        }
+      },
+      required: ['edits'],
       additionalProperties: false
     }
   }
@@ -9870,6 +11266,7 @@ const createScratchTools = vm => ({
   search_blocks: args => searchBlocks(vm, args || {}),
   get_extension_source: args => getExtensionSource(vm, args || {}),
   get_runtime_state: () => getRuntimeState(vm),
+  get_project_scrathon: args => getProjectScrathon(vm, args || {}),
   block_catalog: args => blockCatalog(vm, args || {}),
   Scrathon_doc: () => ({
     content: _docs_scrathon_doc_js__WEBPACK_IMPORTED_MODULE_4__.SCRATHON_DOC
@@ -9877,8 +11274,8 @@ const createScratchTools = vm => ({
   scrathon_example: () => ({
     code: _scrathon_example_js__WEBPACK_IMPORTED_MODULE_10__.SCRATHON_EXAMPLE
   }),
-  get_write_status: () => getWriteReady(),
   apply_scripts: args => applyScripts(vm, args || {}),
+  apply_scrathon_edits: args => applyScrathonEdits(vm, args || {}),
   delete_scripts: args => deleteScripts(vm, args || {}),
   create_variable: args => createVariable(vm, args || {}),
   rename_target: args => renameTarget(vm, args || {})
@@ -9918,9 +11315,9 @@ const previewToolResult = (result, name) => {
       source: "[".concat(result.source.length, " characters of source code]")
     });
   }
-  if (name === 'fetch_url' && result && typeof result === 'object' && typeof result.text === 'string') {
+  if (name === 'get_project_scrathon' && result && typeof result === 'object' && typeof result.document === 'string') {
     value = _objectSpread(_objectSpread({}, result), {}, {
-      text: "[".concat(result.text.length, " characters of text]")
+      document: "[".concat(result.document.length, " characters of Scrathon]")
     });
   }
   let text = '';
@@ -9999,17 +11396,18 @@ const describeToolResult = (name, args, result, ok) => {
         running: Boolean(result.isRunning),
         threads: result.threadCount || 0
       };
-    case 'search_web':
+    case 'get_project_scrathon':
       return {
-        kind: 'web-search',
-        query: String(result.query || ''),
-        count: Array.isArray(result.results) ? result.results.length : 0
+        kind: 'project-scrathon',
+        targets: Number(result.targets) || 0,
+        scripts: Number(result.scripts) || 0,
+        truncated: Boolean(result.truncated)
       };
-    case 'fetch_url':
+    case 'apply_scrathon_edits':
       return {
-        kind: 'page',
-        url: String(result.url || ''),
-        chars: Number(result.chars) || 0
+        kind: 'apply-scrathon-edits',
+        name: result.target && result.target.name || '',
+        replaced: Number(result.replaced) || 0
       };
     case 'apply_scripts':
       return {
@@ -10127,52 +11525,28 @@ __webpack_require__.r(__webpack_exports__);
  */
 /* eslint-disable max-len */
 // prettier-ignore
-const SCRATHON_DOC = "# Scrathon 语言规范 (Scrathon Language Specification)\n\n- **版本**: v1.0\n- **定位**: 专为 AstraEditor / Scratch 体系设计的严格强类型、Pythonic 代码式积木语言\n- **目标**: 为大模型代码生成、积木反编译阅读以及文本化编程提供零歧义、低 Token 消耗、完全匹配底层 Opcode 的 DSL 协议\n\n---\n\n## 目录\n1. 语言概述与设计哲学\n2. 词法与排版规约\n3. 严格类型标签系统（`${t:v}`）\n4. 目标与扩展导入声明\n5. 事件与帽子积木（Hat Blocks）\n6. 自定义积木（Procedures / 函数定义与调用）\n7. 控制流与 C 形积木（Control Flow）\n8. 变量、列表与数据容器（Data & Variables）\n9. 表达式与运算符（Operators）\n10. 官方核心积木 API 映射规范\n11. 外置扩展积木调用规范\n12. 编译期诊断与错误规约\n13. 综合工程示例项目\n14. 编译器流水线设计参考\n\n---\n\n## 1. 语言概述与设计哲学\n\nScrathon 是一门以 Python 语法形态为载体、直接面向 Scratch 运行时与图形块体系的领域特定语言（DSL）。\n\n其核心设计哲学包含以下四条准则：\n\n1. **结构直观（Pythonic Structure）**：利用 4 空格缩进天然对齐 Scratch C 形积木的堆叠嵌套，利用 `@` 装饰器天然对齐帽子积木（Hat Blocks）与过程定义。\n2. **完全匹配（Strict Matching）**：消除所有可能带来歧义的模糊匹配。积木调用、扩展方法必须 1:1 严格对齐官方注册表或底层 Opcode，无对应的调用直接触发编译错误。\n3. **强类型定界（Explicit Typed Sigil）**：所有插入插槽的数值、菜单、布尔、颜色均通过 `${类型:内容}` 显式包裹，与底层阴影积木（Shadow Blocks）保持 1:1 物理映射，彻底消灭歧义。\n4. **双向无损互转（Bidirectional Homomorphism）**：Scrathon 代码不仅能单向编译为 Scratch XML / Blocks，工作区现存的积木也能够 100% 反编译为干净的 Scrathon 代码。\n\n---\n\n## 2. 词法与排版规约\n\n### 2.1 缩进与换行\n- 必须严格采用 **4 个空格** 进行代码缩进，禁止使用制表符（Tab）。\n- 缩进深度增加代表进入 C 形控制积木内部分支（`SUBSTACK` 或 `SUBSTACK2`）。\n- 缩进深度回退代表闭合当前积木分支，接续外层的下一个积木（`next` 关系）。\n- 语句以换行符分隔，单行只允许一条积木指令。\n\n### 2.2 注释\n- 使用 `#` 进行注释，支持整行独立注释与语句行尾注释。\n- 编译器会保留有意义的行注释，并可选择将其转换为 Scratch 工作区中的积木附着注释（Block Comments）。\n\n### 2.3 标识符与命名\n- 变量名、列表名、广播名允许中英文字符、数字与下划线。\n- 建议函数名遵循 `snake_case` 命名风格。\n\n---\n\n## 3. 严格类型标签系统（`${t:v}`）\n\nScratch 底层的插槽具备严格的物理形态区分（圆角数值插槽、六边形布尔插槽、下拉菜单、色块拾取器等）。在 Scrathon 中，所有插槽入参必须由大括号定界符显式标注类型。\n\n### 3.1 类型标签一览表\n\n| 标签 | 类型全称 | Scratch 底层对应 | 阴影生成规则 | 语法示例 |\n| :---: | :--- | :--- | :--- | :--- |\n| **`n`** | **Number** (数值) | `math_number` / `math_integer` | 生成数值型阴影积木 | `${n:10}`, `${n:-3.14}`, `${n:hp + 5}` |\n| **`s`** | **String** (字符串) / **Broadcast** (广播名) | `text` 阴影 / `event_broadcast_menu` 阴影 | 生成文本阴影；广播插槽自动映射到广播消息 ID | `${s:\"Game Over\"}`, `${s:\"game_start\"}` |\n| **`b`** | **Boolean** (布尔) | 六角菱形插槽 | 无阴影，插槽必须填入布尔求值积木 | `${b:True}`, `${b:hp > 0}`, `${b:touching(${m:\"edge\"})}` |\n| **`c`** | **Color** (颜色) | `colour_picker` 拾色块 | 生成十六进制色块阴影 | `${c:\"#FF5722\"}`, `${c:\"#00FF00\"}` |\n| **`m`** | **Menu** (下拉菜单) | 字段专属下拉项 | 生成目标积木绑定的 Field / Menu | `${m:\"mouse-pointer\"}`, `${m:\"mysound\"}` |\n| **`v`** | **Variable** (变量名) | 变量引用字段 | 自动映射到变量 ID；无前缀=全局，`local:`=角色私有 | `${v:\"score\"}` / `${variable:\"score\"}`, `${v:local:\"hp\"}` |\n| **`l`** | **List** (列表名) | 列表引用字段 | 自动映射到列表 ID；无前缀=全局，`local:`=角色私有 | `${l:\"inventory\"}` / `${list:\"inventory\"}`, `${l:local:\"backpack\"}` |\n\n> 变量与列表必须显式区分：`${v:\"...\"}` / `${variable:\"...\"}` 是变量，`${l:\"...\"}` / `${list:\"...\"}` 是列表。`${n:...}` 始终是数值标签，不能用于名字；`${n:list\"...\"}` 会直接报错并提示正确写法。\n\n> 广播名统一使用 `${s:\"...\"}`；编译器会根据目标插槽自动生成 `event_broadcast_menu` 阴影并绑定广播 ID。旧的 `${msg:\"...\"}` 写法仍然兼容，但反编译输出始终为 `${s}`。\n\n### 3.2 强校验规则\n- 若积木插槽期望类型为 `${c:...}`（颜色），传入 `${n:...}` 或 `${s:...}` 均属于编译期类型冲突错误。\n- `${b:...}` 内部必须是布尔字面量（`True`/`False`）、比较表达式或布尔 Reporter 积木，不得将数值作为布尔隐式转换。\n- **变量与列表是动态 Reporter**：`${v:...}` / `${l:...}` 可以直接填入任意数值、字符串、颜色插槽，编译器会保留 `local:` / `global:` 作用域，不再需要写成 `${n:变量名}`。\n  ```python\n  move(${v:local:\"speed\"})          # 数值插槽直接使用局部变量\n  say(${l:\"inventory\"})             # 字符串插槽直接使用列表内容\n  touching_color(${v:\"playerColor\"}) # 颜色插槽直接使用变量\n  ```\n- 变量/列表**不能**填入布尔插槽和下拉菜单字段：布尔插槽请写比较表达式或 `${b:...}`，菜单请写 `${m:...}`。\n- 旧写法 `${n:name}` / `${s:name}` 仍然兼容，但其中的 `name` 不带作用域，等价于全局变量；要首次创建或引用角色私有变量，请使用 `${v:local:\"name\"}` / `${l:local:\"name\"}`。\n\n### 3.3 特殊插槽（音符 / 矩阵 / 扩展菜单）\n\n部分扩展积木的参数不是普通数值插槽，而是 Scratch 的特殊输入控件。Scrathon 会根据扩展元数据自动选择正确的阴影类型：\n\n- **音符**：音乐扩展的 `music.playNoteForBeats` 等音符输入使用 `${n:60}`，会生成 `<shadow type=\"note\"><field name=\"NOTE\">60</field></shadow>`，保留点击弹出钢琴键盘与手动输入数值的能力。\n- **矩阵**：micro:bit 的矩阵输入使用 `${s:\"...\"}`，会生成 `matrix` 阴影并写入 `MATRIX` 字段。\n- **扩展下拉菜单**：乐器、鼓、语音等菜单使用 `${m:\"...\"}`，会自动生成对应的 `<扩展>_menu_<菜单名>` 阴影并写入正确的字段。\n\n---\n\n## 4. 目标与扩展导入声明\n\nScrathon 脚本首部允许声明目标角色作用域与所需加载的外置扩展。\n\n### 4.1 角色目标声明（`target`）\n```python\n# 声明当前脚本将注入到角色 \"Player\" 的独立工作区中\ntarget \"Player\"\n\n# 若针对舞台编写背景与全局逻辑，则指向舞台\ntarget \"Stage\"\n```\n*注：若脚本省略 `target` 声明，编译器默认作用于当前编辑器处于焦点状态的角色。*\n\n### 4.2 扩展模块导入声明（`import`）\n```python\nimport pen\nimport music\nimport text2speech\n```\n*注：编译器在静态解析到 `import <ext>` 时，会自动校验当前 VM 运行时中是否已加载对应扩展；若未加载，将自动触发底层 `vm.extensionManager.loadExtensionIdSync` 完成静默加载。*\n\n---\n\n## 5. 事件与帽子积木（Hat Blocks）\n\n帽子积木通过标准 Python 装饰器（`@`）实现，用于修饰独立的事件响应代码块。\n\n### 5.1 常用事件定义表\n\n```python\n# 1. 绿旗点击事件\n@when_flag_clicked\ndef on_start():\n    ...\n\n# 2. 按键按下事件（参数必须为菜单项 ${m:...}）\n@when_key_pressed(${m:\"space\"})\ndef on_jump():\n    ...\n\n# 3. 角色被点击事件\n@when_this_sprite_clicked\ndef on_click():\n    ...\n\n# 4. 接收到广播事件（参数使用字符串广播名 ${s:...}）\n@when_broadcast(${s:\"game_over\"})\ndef on_game_over():\n    ...\n\n# 5. 舞台背景切换事件\n@when_backdrop_switches(${m:\"backdrop2\"})\ndef on_scene_change():\n    ...\n\n# 6. 响度或计时器大于阈值事件\n@when_greater_than(${m:\"TIMER\"}, ${n:5})\ndef on_timeout():\n    ...\n```\n\n---\n\n## 6. 自定义积木（Procedures / 函数定义与调用）\n\nScratch 中的自定义积木（My Blocks）在底层由定义帽子积木（`procedures_definition`）、原型阴影（`procedures_prototype`）、形参读取（`argument_reporter_*`）和过程调用（`procedures_call`）复合构成。\n\n### 6.1 函数定义规范\n- 必须使用 `@custom_block` 装饰器修饰。\n- 装饰器支持关键字参数 `warp=True|False`（是否勾选“运行时不刷新屏幕”）。\n- 装饰器首个参数可传入**多段标签模板字符串**，其中使用 `${类型:形参名}` 对应形参。\n- 函数形参列表必须严格声明参数类型：`${n:name}`、`${s:name}`、`${b:name}`。\n\n```python\n# 示例 1：基础自定义函数（无穿插标签，默认顺序拼接）\n@custom_block(warp=True)\ndef dash(${n:distance}, ${b:invincible}):\n    if ${b:invincible}:\n        set_ghost_effect(${n:50})\n    move(${n:distance})\n    set_ghost_effect(${n:0})\n\n# 示例 2：带穿插文字标签的多段自定义函数\n@custom_block(\"向右冲刺 ${n:distance} 步，开启无敌: ${b:invincible}\", warp=True)\ndef custom_dash(${n:distance}, ${b:invincible}):\n    ...\n```\n\n### 6.2 形参在函数体内的读取\n函数体内读取外部传入的形参时，编译器自动映射到专用的形参读取块：\n- `${n:distance}` 或 `${s:distance}` ➔ 编译为 `argument_reporter_string_number`\n- `${b:invincible}` ➔ 编译为 `argument_reporter_boolean`\n\n### 6.3 过程调用（Invocation）\n调用函数时必须与定义阶段声明的实参类型完全吻合：\n```python\n# 正确调用\ncustom_dash(${n:50}, ${b:True})\n\n# 错误调用示例（编译期就地拦截并报错）：\n# custom_dash(${s:\"50\"}, ${b:True})  # 报错：参数 1 期望数值类型 ${n:...}，实际传入字符串 ${s:...}\n```\n\n---\n\n## 7. 控制流与 C 形积木（Control Flow）\n\nScratch 的分支与循环积木均拥有垂直包含块的结构（C-Blocks），Scrathon 使用冒号 `:` 与 4 格缩进表达。\n\n### 7.1 控制流语法定义\n\n```python\n# 1. 无限循环 (control_forever)\nforever:\n    move(${n:5})\n    bounce_on_edge()\n\n# 2. 计数循环 (control_repeat)\nrepeat(${n:10}):\n    change_x(${n:5})\n    wait(${n:0.05})\n\n# 3. 条件循环 (control_repeat_until)\nrepeat_until(${b:touching(${m:\"edge\"})}):\n    move(${n:3})\n\n# 4. 单分支条件 (control_if)\nif ${b:hp < 20}:\n    say(${s:\"血量过低！\"}, ${n:1})\n\n# 5. 双分支条件 (control_if_else)\nif ${b:score >= 100}:\n    broadcast(${s:\"stage_clear\"})\n    stop(${m:\"all\"})\nelse:\n    change_var(${v:\"score\"}, ${n:10})\n\n# 6. 多分支条件（elif 编译为 else 分支里的嵌套 if/else）\nif ${b:score >= 100}:\n    broadcast(${s:\"stage_clear\"})\nelif ${b:score >= 50}:\n    say(${s:\"Good!\"})\nelif ${b:score >= 10}:\n    say(${s:\"Keep going\"})\nelse:\n    say(${s:\"Try again\"})\n\n# 7. 等待特定时长 (control_wait)\nwait(${n:0.5})\n\n# 8. 等待条件成立 (control_wait_until)\nwait_until(${b:key_pressed(${m:\"any\"})})\n\n# 9. 终止脚本 (control_stop)\nstop(${m:\"this script\"})  # 可选: \"all\", \"this script\", \"other scripts in sprite\"\n```\n\n---\n\n## 8. 变量、列表与数据容器（Data & Variables）\n\nScrathon 提供对 Scratch 全局/局部变量与列表的精确操作。\n\n### 8.1 变量作用域（全局 / 私有）\n\n- `${v:\"name\"}`：**全局变量**（舞台所有角色共享）。不存在时自动在舞台上创建。\n- `${v:local:\"name\"}`：**当前角色的私有变量**。不存在时自动在当前角色上创建。\n- `${v:global:\"name\"}`：显式指定全局，等价于不写前缀。\n- 列表同理：`${l:\"name\"}` / `${l:local:\"name\"}` / `${l:global:\"name\"}`。\n- 完整单词别名：`${variable:\"name\"}` = `${v:\"name\"}`，`${list:\"name\"}` = `${l:\"name\"}`；作用域前缀同样可用，例如 `${list:local:\"backpack\"}`。\n- `local:` 只能用于 `${v:...}` / `${l:...}` / `${variable:...}` / `${list:...}`；`${n:...}` 是数值标签，不能用于变量名或列表名。\n- 在舞台上使用 `local:` 会报错；舞台没有私有作用域。\n- 反编译时，角色私有变量输出为 `${v:local:\"...\"}`，全局变量输出为 `${v:\"...\"}`。\n- `${v:...}` / `${l:...}` 本身就是 Reporter，可直接填入数值、字符串、颜色插槽；无需再嵌套进 `${n:...}` / `${s:...}`。\n\n> 注意：不带前缀现在明确表示**全局变量**。若要引用当前角色已有的同名私有变量，必须写 `${v:local:\"...\"}`。\n\n### 8.2 变量操作\n```python\n# 全局变量设值 (data_setvariableto)\nset_var(${v:\"score\"}, ${n:0})\n\n# 当前角色私有变量设值\nset_var(${v:local:\"hp\"}, ${n:100})\n\n# 变量累加 (data_changevariableby)\nchange_var(${v:\"score\"}, ${n:1})\n\n# 变量 / 列表直接作为值使用\nmove(${v:local:\"speed\"})\nsay(${l:\"inventory\"})\n\n# 显示与隐藏变量监视器\nshow_variable(${v:\"score\"})\nhide_variable(${v:\"score\"})\n```\n\n### 8.3 列表操作\n```python\n# 添加项到全局列表末尾 (data_addtolist)\nlist_add(${l:\"inventory\"}, ${s:\"Iron Sword\"})\n\n# 当前角色的私有列表\nlist_add(${l:local:\"backpack\"}, ${s:\"Potion\"})\n\n# 删除列表指定项或清空 (data_deleteoflist / data_deletealloflist)\nlist_delete(${l:\"inventory\"}, ${n:1})\nlist_delete_all(${l:\"inventory\"})\n\n# 插入项到指定位置 (data_insertatlist)\nlist_insert(${l:\"inventory\"}, ${n:1}, ${s:\"Wooden Shield\"})\n\n# 替换指定项 (data_replaceitemoflist)\nlist_replace(${l:\"inventory\"}, ${n:1}, ${s:\"Steel Shield\"})\n\n# 读取列表项作为 Reporter 积木\nsay(list_item(${l:\"inventory\"}, ${n:1}))\n```\n\n---\n\n## 9. 表达式与运算符（Operators）\n\n复杂的表达式直接嵌套在 `${n:...}`、`${s:...}` 或 `${b:...}` 内部，由编译器递归构建对应的嵌套 Reporter 节点。\n\n### 9.1 数值运算符（嵌入在 `${n:...}` 中）\n- 基础四则运算：`+`, `-`, `*`, `/` ➔ 分别编译为 `operator_add`, `operator_subtract`, `operator_multiply`, `operator_divide`\n- 取余：`%` ➔ 编译为 `operator_mod`\n- 四舍五入：`round(expr)` ➔ 编译为 `operator_round`\n- 随机数生成：`random(${n:min}, ${n:max})` ➔ 编译为 `operator_random`\n- 数学函数：`math(${m:func}, ${n:val})` ➔ 编译为 `operator_mathop`（支持 `sqrt`, `sin`, `cos`, `abs` 等）\n\n### 9.2 布尔关系运算符（嵌入在 `${b:...}` 中）\n- 大于、小于、等于：`>`, `<`, `==` ➔ 编译为 `operator_gt`, `operator_lt`, `operator_equals`\n- 逻辑与：`and` ➔ 编译为 `operator_and`\n- 逻辑或：`or` ➔ 编译为 `operator_or`\n- 逻辑非：`not` ➔ 编译为 `operator_not`\n- 字符串包含：`contains(${s:str1}, ${s:str2})` ➔ 编译为 `operator_contains`\n\n### 9.3 字符串拼接（嵌入在 `${s:...}` 中）\n- 字符串合并：`join(${s:str1}, ${s:str2})` ➔ 编译为 `operator_join`\n- 提取第 N 个字符：`letter_of(${n:pos}, ${s:str})` ➔ 编译为 `operator_letter_of`\n- 字符串长度：`length_of(${s:str})` ➔ 编译为 `operator_length`\n\n---\n\n## 10. 官方核心积木 API 映射规范\n\n以下指令名称为系统标准保留字，与 Scratch 核心积木实现严格 1:1 物理映射：\n\n### 10.1 运动分类 (Motion)\n- `move(${n:steps})` ➔ `motion_movesteps`\n- `turn_right(${n:degrees})` ➔ `motion_turnright`\n- `turn_left(${n:degrees})` ➔ `motion_turnleft`\n- `go_to_xy(${n:x}, ${n:y})` ➔ `motion_gotoxy`\n- `go_to(${m:target})` ➔ `motion_goto`\n- `glide_to_xy(${n:secs}, ${n:x}, ${n:y})` ➔ `motion_glidesecstoxy`\n- `set_x(${n:x})` ➔ `motion_setx`\n- `change_x(${n:dx})` ➔ `motion_changexby`\n- `set_y(${n:y})` ➔ `motion_sety`\n- `change_y(${n:dy})` ➔ `motion_changeyby`\n- `bounce_on_edge()` ➔ `motion_ifonedgebounce`\n- `set_rotation_style(${m:style})` ➔ `motion_setrotationstyle`\n\n### 10.2 外观分类 (Looks)\n- `say_for_secs(${s:text}, ${n:secs})` ➔ `looks_sayforsecs`\n- `say(${s:text})` ➔ `looks_say`\n- `think_for_secs(${s:text}, ${n:secs})` ➔ `looks_thinkforsecs`\n- `think(${s:text})` ➔ `looks_think`\n- `switch_costume(${m:costume})` ➔ `looks_switchcostumeto`\n- `next_costume()` ➔ `looks_nextcostume`\n- `switch_backdrop(${m:backdrop})` ➔ `looks_switchbackdropto`\n- `next_backdrop()` ➔ `looks_nextbackdrop`\n- `change_size_by(${n:delta})` ➔ `looks_changesizeby`\n- `set_size_to(${n:percent})` ➔ `looks_setsizeto`\n- `set_effect(${m:effect}, ${n:value})` ➔ `looks_seteffectto`\n- `change_effect_by(${m:effect}, ${n:delta})` ➔ `looks_changeeffectby`\n- `clear_graphic_effects()` ➔ `looks_cleargraphiceffects`\n- `show()` ➔ `looks_show`\n- `hide()` ➔ `looks_hide`\n- `go_to_layer(${m:\"front\" | \"back\"})` ➔ `looks_gotofrontback`\n\n### 10.3 声音分类 (Sound)\n- `play_sound_until_done(${m:sound})` ➔ `sound_playuntildone`\n- `start_sound(${m:sound})` ➔ `sound_play`\n- `stop_all_sounds()` ➔ `sound_stopallsounds`\n- `change_volume_by(${n:delta})` ➔ `sound_changevolumeby`\n- `set_volume_to(${n:volume})` ➔ `sound_setvolumeto`\n\n### 10.4 侦测分类 (Sensing)\n- `touching(${m:target})` ➔ `sensing_touchingobject`（布尔值）\n- `touching_color(${c:color})` ➔ `sensing_touchingcolor`（布尔值）\n- `distance_to(${m:target})` ➔ `sensing_distanceto`（数值）\n- `ask_and_wait(${s:prompt})` ➔ `sensing_askandwait`\n- `key_pressed(${m:key})` ➔ `sensing_keypressed`（布尔值）\n- `mouse_down()` ➔ `sensing_mousedown`（布尔值）\n- `mouse_x()` / `mouse_y()` ➔ `sensing_mousex` / `sensing_mousey`\n\n---\n\n## 11. 外置扩展积木调用规范\n\n对于官方扩展及第三方扩展积木，Scrathon 实行 **“命名空间 + 确定性 Opcode 完全对齐”** 规则：\n调用格式为：`模块名.Opcode(${类型:值}, ...)`\n\n### 11.1 画笔扩展 (`pen`) 示例\n```python\nimport pen\n\npen.clear()\npen.penDown()\npen.penUp()\n\n# 1. 设置色块 (setPenColorToColor 严格接受颜色 ${c:...})\npen.setPenColorToColor(${c:\"#00E5FF\"})\n\n# 2. 设置分量数值 (setPenColorParamTo 严格接受菜单 ${m:...} 与数值 ${n:...})\npen.setPenColorParamTo(${m:\"brightness\"}, ${n:100})\n\n# 3. 改变分量数值 (changePenColorParamBy 严格接受菜单 ${m:...} 与增量 ${n:...})\npen.changePenColorParamBy(${m:\"saturation\"}, ${n:10})\n\n# 4. 设置笔触粗细 (setPenSizeTo 严格接受数值 ${n:...})\npen.setPenSizeTo(${n:4})\n```\n\n### 11.2 音乐扩展 (`music`) 示例\n```python\nimport music\n\n# 击打乐器：乐器代号与拍数\nmusic.playDrumForBeats(${m:1}, ${n:0.25})\n\n# 休止指定拍数\nmusic.restForBeats(${n:0.5})\n\n# 演奏音符：MIDI 音高 (0~127) 与拍数\nmusic.playNoteForBeats(${n:60}, ${n:0.5})\n\n# 设定乐器编号\nmusic.setInstrument(${m:1})\n```\n\n### 11.3 文字朗读扩展 (`text2speech`) 示例\n```python\nimport text2speech\n\ntext2speech.speakAndWait(${s:\"欢迎来到 AstraEditor！\"})\ntext2speech.setVoice(${m:\"ALTO\"})\ntext2speech.setLanguage(${m:\"zh-cn\"})\n```\n\n---\n\n## 12. 编译期诊断与错误规约\n\n在严格匹配原则下，编译器会在词法、语法与符号分析阶段实行就地拦截，输出确定性诊断信息。\n\n### 12.1 诊断错误分类\n1. **`SyntaxError` (语法结构错误)**：缺少冒号 `:`、缩进未对齐 4 的倍数、大括号定界符 `${` 未闭合。\n2. **`UnknownInstructionError` (未知积木错误)**：调用了不存在的积木指令或拼写错误的 Opcode。\n3. **`TypeMismatchError` (插槽类型冲突错误)**：实参标签与积木插槽的定义冲突（例如向 `${c:...}` 插槽传入了 `${n:50}`）。\n4. **`ArgumentCountError` (参数个数错误)**：传入实参数量少于或多于目标积木所定义的必需输入数量。\n5. **`UnimportedModuleError` (模块未导入错误)**：调用扩展方法时未在文件前部声明 `import <ext>`。\n\n### 12.2 错误输出格式规范\n编译器必须明确输出发生错误的行号、错误片段及修复建议，例如：\n\n```text\n[Scrathon CompileError]\nFile: \"Sprite1.py\", Line 14, Column 5\nCode: pen.setPenColorToColor(${n:50})\n      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nTypeMismatchError:\n  Block 'pen_setPenColorToColor' slot 'COLOR' expects a color token (${c:...}),\n  but received a number token (${n:...}).\n\nCorrect Syntax:\n  pen.setPenColorToColor(${c:\"#FF0000\"})\n```\n\n---\n\n## 13. 综合工程示例项目\n\n以下为一个完整的、可直接被编译器编译并在 Scratch 工作区中无损呈现的 Scrathon 脚本：\n\n```python\ntarget \"Player\"\nimport pen\nimport music\n\n# -------------------------------------------------------------\n# 1. 自定义积木定义：带类型参数与无刷新屏幕 (Warp)\n# -------------------------------------------------------------\n@custom_block(\"绘制多边形，边数 ${n:sides}，边长: ${n:length}，颜色: ${c:line_color}\", warp=True)\ndef draw_polygon(${n:sides}, ${n:length}, ${c:line_color}):\n    pen.setPenColorToColor(${c:line_color})\n    pen.penDown()\n    repeat(${n:sides}):\n        move(${n:length})\n        turn_right(${n:360 / sides})\n    pen.penUp()\n\n# -------------------------------------------------------------\n# 2. 绿旗主入口脚本\n# -------------------------------------------------------------\n@when_flag_clicked\ndef main():\n    # 数据与环境初始化\n    set_var(${v:\"score\"}, ${n:0})\n    show_variable(${v:\"score\"})\n    clear_graphic_effects()\n    set_size_to(${n:100})\n    go_to_xy(${n:0}, ${n:0})\n    \n    # 画布初始化\n    pen.clear()\n    pen.setPenSizeTo(${n:3})\n    \n    # 调用自定义函数绘制一个天蓝色六边形\n    draw_polygon(${n:6}, ${n:60}, ${c:\"#00E5FF\"})\n    \n    say_for_secs(${s:\"图形绘制完毕！按空格键跳跃。\"}, ${n:2})\n    \n    # 核心常驻循环\n    forever:\n        move(${n:4})\n        bounce_on_edge()\n        \n        # 碰撞与拾取逻辑\n        if ${b:touching(${m:\"_mouse_\"})}:\n            change_var(${v:\"score\"}, ${n:1})\n            start_sound(${m:\"pop\"})\n            \n        wait(${n:0.02})\n\n# -------------------------------------------------------------\n# 3. 按键控制与广播触发\n# -------------------------------------------------------------\n@when_key_pressed(${m:\"space\"})\ndef on_jump():\n    # 跳跃模拟\n    repeat(${n:8}):\n        change_y(${n:10})\n    repeat(${n:8}):\n        change_y(${n:-10})\n        \n    # 分数过关校验\n    if ${b:${v:\"score\"} >= 10}:\n        broadcast(${s:\"stage_clear\"})\n\n# -------------------------------------------------------------\n# 4. 广播事件监听\n# -------------------------------------------------------------\n@when_broadcast(${s:\"stage_clear\"})\ndef on_clear():\n    say(${s:\"恭喜通关！\"})\n    music.playNoteForBeats(${n:72}, ${n:0.5})\n    stop(${m:\"all\"})\n```\n\n---\n\n## 14. 编译器流水线设计参考\n\n在实现 Scrathon 编译器与反编译器时，推荐按三阶段流水线推进：\n\n1. **词法阶段 (Tokenizer / Lexer)**：\n   - 维护缩进栈（Indent Stack），将空格缩进转化为 `INDENT` 与 `DEDENT` 标记；\n   - 提取并严格验证 `${类型:内容}` 词元。\n2. **语法与抽象语法树阶段 (AST Parser)**：\n   - 解析 `@装饰器` 并识别帽子积木；\n   - 识别 `@custom_block` 并构建过程定义节点（含 Mutation 元数据）；\n   - 将 C 形块分支构建为 `body: [...]` 树形节点，消灭底层的 `next` 递归负担。\n3. **XML 发射阶段 (Scratch-Blocks XML Emitter)**：\n   - 将 AST 映射为符合 `scratch-blocks` 规范的原生 XML；\n   - 自动装配对应插槽的阴影积木（`<shadow type=\"math_number\">` 等）；\n   - 最终提交至 `Blockly.Xml.domToWorkspace`，原子化完成工作区渲染并保留 Ctrl+Z 撤销能力。\n";
+const SCRATHON_DOC = "# Scrathon 语言规范 (Scrathon Language Specification)\n\n- **版本**: v1.0\n- **定位**: 专为 AstraEditor / Scratch 体系设计的严格强类型、Pythonic 代码式积木语言\n- **目标**: 为大模型代码生成、积木反编译阅读以及文本化编程提供零歧义、低 Token 消耗、完全匹配底层 Opcode 的 DSL 协议\n\n---\n\n## 目录\n1. 语言概述与设计哲学\n2. 词法与排版规约\n3. 严格类型标签系统（`${t:v}`）\n4. 目标与扩展导入声明\n5. 事件与帽子积木（Hat Blocks）\n6. 自定义积木（Procedures / 函数定义与调用）\n7. 控制流与 C 形积木（Control Flow）\n8. 变量、列表与数据容器（Data & Variables）\n9. 表达式与运算符（Operators）\n10. 官方核心积木 API 映射规范\n11. 外置扩展积木调用规范\n12. 编译期诊断与错误规约\n13. 综合工程示例项目\n14. 编译器流水线设计参考\n\n---\n\n## 1. 语言概述与设计哲学\n\nScrathon 是一门以 Python 语法形态为载体、直接面向 Scratch 运行时与图形块体系的领域特定语言（DSL）。\n\n其核心设计哲学包含以下四条准则：\n\n1. **结构直观（Pythonic Structure）**：利用 4 空格缩进天然对齐 Scratch C 形积木的堆叠嵌套，利用 `@` 装饰器天然对齐帽子积木（Hat Blocks）与过程定义。\n2. **完全匹配（Strict Matching）**：消除所有可能带来歧义的模糊匹配。积木调用、扩展方法必须 1:1 严格对齐官方注册表或底层 Opcode，无对应的调用直接触发编译错误。\n3. **强类型定界（Explicit Typed Sigil）**：所有插入插槽的数值、菜单、布尔、颜色均通过 `${类型:内容}` 显式包裹，与底层阴影积木（Shadow Blocks）保持 1:1 物理映射，彻底消灭歧义。\n4. **双向无损互转（Bidirectional Homomorphism）**：Scrathon 代码不仅能单向编译为 Scratch XML / Blocks，工作区现存的积木也能够 100% 反编译为干净的 Scrathon 代码。\n\n---\n\n## 2. 词法与排版规约\n\n### 2.1 缩进与换行\n- 必须严格采用 **4 个空格** 进行代码缩进，禁止使用制表符（Tab）。\n- 缩进深度增加代表进入 C 形控制积木内部分支（`SUBSTACK` 或 `SUBSTACK2`）。\n- 缩进深度回退代表闭合当前积木分支，接续外层的下一个积木（`next` 关系）。\n- 语句以换行符分隔，单行只允许一条积木指令。\n\n### 2.2 注释\n- 使用 `#` 进行注释，支持整行独立注释与语句行尾注释。\n- 引号内的 `#` 不会被当作注释起点。\n- **当前实现**：注释在词法阶段被剥离，不参与编译，也不会写回 Blockly；注释仅用于给人阅读。若需要积木附着注释，需在 Blockly 中手动添加。\n\n### 2.3 标识符与命名\n- 变量名、列表名、广播名允许中英文字符、数字与下划线。\n- 建议函数名遵循 `snake_case` 命名风格。\n\n---\n\n## 3. 严格类型标签系统（`${t:v}`）\n\nScratch 底层的插槽具备严格的物理形态区分（圆角数值插槽、六边形布尔插槽、下拉菜单、色块拾取器等）。在 Scrathon 中，所有插槽入参必须由大括号定界符显式标注类型。\n\n### 3.1 类型标签一览表\n\n| 标签 | 类型全称 | Scratch 底层对应 | 阴影生成规则 | 语法示例 |\n| :---: | :--- | :--- | :--- | :--- |\n| **`n`** | **Number** (数值) | `math_number` / `math_integer` | 生成数值型阴影积木 | `${n:10}`, `${n:-3.14}`, `${n:hp + 5}` |\n| **`s`** | **String** (字符串) / **Broadcast** (广播名) | `text` 阴影 / `event_broadcast_menu` 阴影 | 生成文本阴影；广播插槽自动映射到广播消息 ID | `${s:\"Game Over\"}`, `${s:\"game_start\"}` |\n| **`b`** | **Boolean** (布尔) | 六角菱形插槽 | 无阴影，插槽必须填入布尔求值积木 | `${b:True}`, `${b:hp > 0}`, `${b:touching(${m:\"edge\"})}` |\n| **`c`** | **Color** (颜色) | `colour_picker` 拾色块 | 生成十六进制色块阴影 | `${c:\"#FF5722\"}`, `${c:\"#00FF00\"}` |\n| **`m`** | **Menu** (下拉菜单) | 字段专属下拉项 | 生成目标积木绑定的 Field / Menu | `${m:\"mouse-pointer\"}`, `${m:\"mysound\"}` |\n| **`v`** | **Variable** (变量名) | 变量引用字段 | 自动映射到变量 ID；无前缀=全局，`local:`=角色私有 | `${v:\"score\"}` / `${variable:\"score\"}`, `${v:local:\"hp\"}` |\n| **`l`** | **List** (列表名) | 列表引用字段 | 自动映射到列表 ID；无前缀=全局，`local:`=角色私有 | `${l:\"inventory\"}` / `${list:\"inventory\"}`, `${l:local:\"backpack\"}` |\n\n> 变量与列表必须显式区分：`${v:\"...\"}` / `${variable:\"...\"}` 是变量，`${l:\"...\"}` / `${list:\"...\"}` 是列表。`${n:...}` 始终是数值标签，不能用于名字；`${n:list\"...\"}` 会直接报错并提示正确写法。\n\n> 广播名统一使用 `${s:\"...\"}`；编译器会根据目标插槽自动生成 `event_broadcast_menu` 阴影并绑定广播 ID。旧的 `${msg:\"...\"}` 写法仍然兼容，但反编译输出始终为 `${s}`。\n\n### 3.2 强校验规则\n- 若积木插槽期望类型为 `${c:...}`（颜色），传入 `${n:...}` 或 `${s:...}` 均属于编译期类型冲突错误。\n- `${b:...}` 内部必须是布尔字面量（`True`/`False`）、比较表达式或布尔 Reporter 积木，不得将数值作为布尔隐式转换。\n- **变量与列表是动态 Reporter**：`${v:...}` / `${l:...}` 可以直接填入任意数值、字符串、颜色插槽，编译器会保留 `local:` / `global:` 作用域，不再需要写成 `${n:变量名}`。\n  ```python\n  move(${v:local:\"speed\"})          # 数值插槽直接使用局部变量\n  say(${l:\"inventory\"})             # 字符串插槽直接使用列表内容\n  touching_color(${v:\"playerColor\"}) # 颜色插槽直接使用变量\n  ```\n- 变量/列表**不能**填入布尔插槽和下拉菜单字段：布尔插槽请写比较表达式或 `${b:...}`，菜单请写 `${m:...}`。\n- 旧写法 `${n:name}` / `${s:name}` 仍然兼容，但其中的 `name` 不带作用域，等价于全局变量；要首次创建或引用角色私有变量，请使用 `${v:local:\"name\"}` / `${l:local:\"name\"}`。\n\n### 3.3 特殊插槽（音符 / 矩阵 / 扩展菜单）\n\n部分扩展积木的参数不是普通数值插槽，而是 Scratch 的特殊输入控件。Scrathon 会根据扩展元数据自动选择正确的阴影类型：\n\n- **音符**：音乐扩展的 `music.playNoteForBeats` 等音符输入使用 `${n:60}`，会生成 `<shadow type=\"note\"><field name=\"NOTE\">60</field></shadow>`，保留点击弹出钢琴键盘与手动输入数值的能力。\n- **矩阵**：micro:bit 的矩阵输入使用 `${s:\"...\"}`，会生成 `matrix` 阴影并写入 `MATRIX` 字段。\n- **扩展下拉菜单**：乐器、鼓、语音等菜单使用 `${m:\"...\"}`，会自动生成对应的 `<扩展>_menu_<菜单名>` 阴影并写入正确的字段。\n\n---\n\n## 4. 目标与扩展导入声明\n\nScrathon 脚本首部允许声明目标角色作用域与所需加载的外置扩展。\n\n### 4.1 角色目标声明（`target`）\n```python\n# 声明当前脚本将注入到角色 \"Player\" 的独立工作区中\ntarget \"Player\"\n\n# 若针对舞台编写背景与全局逻辑，则指向舞台\ntarget \"Stage\"\n```\n*注：若脚本省略 `target` 声明，编译器默认作用于当前编辑器处于焦点状态的角色。*\n\n### 4.2 扩展模块导入声明（`import`）\n```python\nimport pen\nimport music\nimport text2speech\n```\n*注：编译器在静态解析到 `import <ext>` 时，会自动校验当前 VM 运行时中是否已加载对应扩展；若未加载，将自动触发底层 `vm.extensionManager.loadExtensionIdSync` 完成静默加载。*\n\n---\n\n## 5. 事件与帽子积木（Hat Blocks）\n\n帽子积木通过标准 Python 装饰器（`@`）实现，用于修饰独立的事件响应代码块。\n\n### 5.1 常用事件定义表\n\n```python\n# 1. 绿旗点击事件\n@when_flag_clicked\ndef on_start():\n    ...\n\n# 2. 按键按下事件（参数必须为菜单项 ${m:...}）\n@when_key_pressed(${m:\"space\"})\ndef on_jump():\n    ...\n\n# 3. 角色被点击事件\n@when_this_sprite_clicked\ndef on_click():\n    ...\n\n# 4. 接收到广播事件（参数使用字符串广播名 ${s:...}）\n@when_broadcast(${s:\"game_over\"})\ndef on_game_over():\n    ...\n\n# 5. 舞台背景切换事件\n@when_backdrop_switches(${m:\"backdrop2\"})\ndef on_scene_change():\n    ...\n\n# 6. 响度或计时器大于阈值事件\n@when_greater_than(${m:\"TIMER\"}, ${n:5})\ndef on_timeout():\n    ...\n```\n\n---\n\n## 6. 自定义积木（Procedures / 函数定义与调用）\n\nScratch 中的自定义积木（My Blocks）在底层由定义帽子积木（`procedures_definition`）、原型阴影（`procedures_prototype`）、形参读取（`argument_reporter_*`）和过程调用（`procedures_call`）复合构成。\n\n### 6.1 函数定义规范\n- 必须使用 `@custom_block` 装饰器修饰。\n- 装饰器支持关键字参数 `warp=True|False`（是否勾选“运行时不刷新屏幕”）。\n- 装饰器首个参数可传入**多段标签模板字符串**，其中使用 `${类型:形参名}` 对应形参。\n- 函数形参列表必须严格声明参数类型：`${n:name}`、`${s:name}`、`${b:name}`。\n\n```python\n# 示例 1：基础自定义函数（无穿插标签，默认顺序拼接）\n@custom_block(warp=True)\ndef dash(${n:distance}, ${b:invincible}):\n    if ${b:invincible}:\n        set_ghost_effect(${n:50})\n    move(${n:distance})\n    set_ghost_effect(${n:0})\n\n# 示例 2：带穿插文字标签的多段自定义函数\n@custom_block(\"向右冲刺 ${n:distance} 步，开启无敌: ${b:invincible}\", warp=True)\ndef custom_dash(${n:distance}, ${b:invincible}):\n    ...\n```\n\n### 6.2 形参在函数体内的读取\n函数体内读取外部传入的形参时，编译器自动映射到专用的形参读取块：\n- `${n:distance}` 或 `${s:distance}` ➔ 编译为 `argument_reporter_string_number`\n- `${b:invincible}` ➔ 编译为 `argument_reporter_boolean`\n\n### 6.3 过程调用（Invocation）\n调用函数时必须与定义阶段声明的实参类型完全吻合：\n```python\n# 正确调用\ncustom_dash(${n:50}, ${b:True})\n\n# 错误调用示例（编译期就地拦截并报错）：\n# custom_dash(${s:\"50\"}, ${b:True})  # 报错：参数 1 期望数值类型 ${n:...}，实际传入字符串 ${s:...}\n```\n\n---\n\n## 7. 控制流与 C 形积木（Control Flow）\n\nScratch 的分支与循环积木均拥有垂直包含块的结构（C-Blocks），Scrathon 使用冒号 `:` 与 4 格缩进表达。\n\n### 7.1 控制流语法定义\n\n```python\n# 1. 无限循环 (control_forever)\nforever:\n    move(${n:5})\n    bounce_on_edge()\n\n# 2. 计数循环 (control_repeat)\nrepeat(${n:10}):\n    change_x(${n:5})\n    wait(${n:0.05})\n\n# 3. 条件循环 (control_repeat_until)\nrepeat_until(${b:touching(${m:\"edge\"})}):\n    move(${n:3})\n\n# 4. 单分支条件 (control_if)\nif ${b:hp < 20}:\n    say(${s:\"血量过低！\"}, ${n:1})\n\n# 5. 双分支条件 (control_if_else)\nif ${b:score >= 100}:\n    broadcast(${s:\"stage_clear\"})\n    stop(${m:\"all\"})\nelse:\n    change_var(${v:\"score\"}, ${n:10})\n\n# 6. 多分支条件（elif 编译为 else 分支里的嵌套 if/else）\nif ${b:score >= 100}:\n    broadcast(${s:\"stage_clear\"})\nelif ${b:score >= 50}:\n    say(${s:\"Good!\"})\nelif ${b:score >= 10}:\n    say(${s:\"Keep going\"})\nelse:\n    say(${s:\"Try again\"})\n\n# 7. 等待特定时长 (control_wait)\nwait(${n:0.5})\n\n# 8. 等待条件成立 (control_wait_until)\nwait_until(${b:key_pressed(${m:\"any\"})})\n\n# 9. 终止脚本 (control_stop)\nstop(${m:\"this script\"})  # 可选: \"all\", \"this script\", \"other scripts in sprite\"\n```\n\n---\n\n## 8. 变量、列表与数据容器（Data & Variables）\n\nScrathon 提供对 Scratch 全局/局部变量与列表的精确操作。\n\n### 8.1 变量作用域（全局 / 私有）\n\n- `${v:\"name\"}`：**全局变量**（舞台所有角色共享）。不存在时自动在舞台上创建。\n- `${v:local:\"name\"}`：**当前角色的私有变量**。不存在时自动在当前角色上创建。\n- `${v:global:\"name\"}`：显式指定全局，等价于不写前缀。\n- 列表同理：`${l:\"name\"}` / `${l:local:\"name\"}` / `${l:global:\"name\"}`。\n- 完整单词别名：`${variable:\"name\"}` = `${v:\"name\"}`，`${list:\"name\"}` = `${l:\"name\"}`；作用域前缀同样可用，例如 `${list:local:\"backpack\"}`。\n- `local:` 只能用于 `${v:...}` / `${l:...}` / `${variable:...}` / `${list:...}`；`${n:...}` 是数值标签，不能用于变量名或列表名。\n- 在舞台上使用 `local:` 会报错；舞台没有私有作用域。\n- 反编译时，角色私有变量输出为 `${v:local:\"...\"}`，全局变量输出为 `${v:\"...\"}`。\n- `${v:...}` / `${l:...}` 本身就是 Reporter，可直接填入数值、字符串、颜色插槽；无需再嵌套进 `${n:...}` / `${s:...}`。\n\n> 注意：不带前缀现在明确表示**全局变量**。若要引用当前角色已有的同名私有变量，必须写 `${v:local:\"...\"}`。\n\n### 8.2 变量操作\n```python\n# 全局变量设值 (data_setvariableto)\nset_var(${v:\"score\"}, ${n:0})\n\n# 当前角色私有变量设值\nset_var(${v:local:\"hp\"}, ${n:100})\n\n# 变量累加 (data_changevariableby)\nchange_var(${v:\"score\"}, ${n:1})\n\n# 变量 / 列表直接作为值使用\nmove(${v:local:\"speed\"})\nsay(${l:\"inventory\"})\n\n# 显示与隐藏变量监视器\nshow_variable(${v:\"score\"})\nhide_variable(${v:\"score\"})\n```\n\n### 8.3 列表操作\n```python\n# 添加项到全局列表末尾 (data_addtolist)\nlist_add(${l:\"inventory\"}, ${s:\"Iron Sword\"})\n\n# 当前角色的私有列表\nlist_add(${l:local:\"backpack\"}, ${s:\"Potion\"})\n\n# 删除列表指定项或清空 (data_deleteoflist / data_deletealloflist)\nlist_delete(${l:\"inventory\"}, ${n:1})\nlist_delete_all(${l:\"inventory\"})\n\n# 插入项到指定位置 (data_insertatlist)\nlist_insert(${l:\"inventory\"}, ${n:1}, ${s:\"Wooden Shield\"})\n\n# 替换指定项 (data_replaceitemoflist)\nlist_replace(${l:\"inventory\"}, ${n:1}, ${s:\"Steel Shield\"})\n\n# 读取列表项作为 Reporter 积木\nsay(list_item(${l:\"inventory\"}, ${n:1}))\n```\n\n---\n\n## 9. 表达式与运算符（Operators）\n\n复杂的表达式直接嵌套在 `${n:...}`、`${s:...}` 或 `${b:...}` 内部，由编译器递归构建对应的嵌套 Reporter 节点。\n\n### 9.1 数值运算符（嵌入在 `${n:...}` 中）\n- 基础四则运算：`+`, `-`, `*`, `/` ➔ 分别编译为 `operator_add`, `operator_subtract`, `operator_multiply`, `operator_divide`\n- 取余：`%` ➔ 编译为 `operator_mod`\n- 四舍五入：`round(expr)` ➔ 编译为 `operator_round`\n- 随机数生成：`random(${n:min}, ${n:max})` ➔ 编译为 `operator_random`\n- 数学函数：`math(${m:func}, ${n:val})` ➔ 编译为 `operator_mathop`（支持 `sqrt`, `sin`, `cos`, `abs` 等）\n\n### 9.2 布尔关系运算符（嵌入在 `${b:...}` 中）\n- 大于、小于、等于：`>`, `<`, `==` ➔ 编译为 `operator_gt`, `operator_lt`, `operator_equals`\n- 逻辑与：`and` ➔ 编译为 `operator_and`\n- 逻辑或：`or` ➔ 编译为 `operator_or`\n- 逻辑非：`not` ➔ 编译为 `operator_not`\n- 字符串包含：`contains(${s:str1}, ${s:str2})` ➔ 编译为 `operator_contains`\n\n### 9.3 字符串拼接（嵌入在 `${s:...}` 中）\n- 字符串合并：`join(${s:str1}, ${s:str2})` ➔ 编译为 `operator_join`\n- 提取第 N 个字符：`letter_of(${n:pos}, ${s:str})` ➔ 编译为 `operator_letter_of`\n- 字符串长度：`length_of(${s:str})` ➔ 编译为 `operator_length`\n\n---\n\n## 10. 官方核心积木 API 映射规范\n\n以下指令名称为系统标准保留字，与 Scratch 核心积木实现严格 1:1 物理映射：\n\n### 10.1 运动分类 (Motion)\n- `move(${n:steps})` ➔ `motion_movesteps`\n- `turn_right(${n:degrees})` ➔ `motion_turnright`\n- `turn_left(${n:degrees})` ➔ `motion_turnleft`\n- `go_to_xy(${n:x}, ${n:y})` ➔ `motion_gotoxy`\n- `go_to(${m:target})` ➔ `motion_goto`\n- `glide_to_xy(${n:secs}, ${n:x}, ${n:y})` ➔ `motion_glidesecstoxy`\n- `set_x(${n:x})` ➔ `motion_setx`\n- `change_x(${n:dx})` ➔ `motion_changexby`\n- `set_y(${n:y})` ➔ `motion_sety`\n- `change_y(${n:dy})` ➔ `motion_changeyby`\n- `bounce_on_edge()` ➔ `motion_ifonedgebounce`\n- `set_rotation_style(${m:style})` ➔ `motion_setrotationstyle`\n\n### 10.2 外观分类 (Looks)\n- `say_for_secs(${s:text}, ${n:secs})` ➔ `looks_sayforsecs`\n- `say(${s:text})` ➔ `looks_say`\n- `think_for_secs(${s:text}, ${n:secs})` ➔ `looks_thinkforsecs`\n- `think(${s:text})` ➔ `looks_think`\n- `switch_costume(${m:costume})` ➔ `looks_switchcostumeto`\n- `next_costume()` ➔ `looks_nextcostume`\n- `switch_backdrop(${m:backdrop})` ➔ `looks_switchbackdropto`\n- `next_backdrop()` ➔ `looks_nextbackdrop`\n- `change_size_by(${n:delta})` ➔ `looks_changesizeby`\n- `set_size_to(${n:percent})` ➔ `looks_setsizeto`\n- `set_effect(${m:effect}, ${n:value})` ➔ `looks_seteffectto`\n- `change_effect_by(${m:effect}, ${n:delta})` ➔ `looks_changeeffectby`\n- `clear_graphic_effects()` ➔ `looks_cleargraphiceffects`\n- `show()` ➔ `looks_show`\n- `hide()` ➔ `looks_hide`\n- `go_to_layer(${m:\"front\" | \"back\"})` ➔ `looks_gotofrontback`\n\n### 10.3 声音分类 (Sound)\n- `play_sound_until_done(${m:sound})` ➔ `sound_playuntildone`\n- `start_sound(${m:sound})` ➔ `sound_play`\n- `stop_all_sounds()` ➔ `sound_stopallsounds`\n- `change_volume_by(${n:delta})` ➔ `sound_changevolumeby`\n- `set_volume_to(${n:volume})` ➔ `sound_setvolumeto`\n\n### 10.4 侦测分类 (Sensing)\n- `touching(${m:target})` ➔ `sensing_touchingobject`（布尔值）\n- `touching_color(${c:color})` ➔ `sensing_touchingcolor`（布尔值）\n- `distance_to(${m:target})` ➔ `sensing_distanceto`（数值）\n- `ask_and_wait(${s:prompt})` ➔ `sensing_askandwait`\n- `key_pressed(${m:key})` ➔ `sensing_keypressed`（布尔值）\n- `mouse_down()` ➔ `sensing_mousedown`（布尔值）\n- `mouse_x()` / `mouse_y()` ➔ `sensing_mousex` / `sensing_mousey`\n\n---\n\n## 11. 外置扩展积木调用规范\n\n对于官方扩展及第三方扩展积木，Scrathon 实行 **“命名空间 + 确定性 Opcode 完全对齐”** 规则：\n调用格式为：`模块名.Opcode(${类型:值}, ...)`\n\n### 11.1 画笔扩展 (`pen`) 示例\n```python\nimport pen\n\npen.clear()\npen.penDown()\npen.penUp()\n\n# 1. 设置色块 (setPenColorToColor 严格接受颜色 ${c:...})\npen.setPenColorToColor(${c:\"#00E5FF\"})\n\n# 2. 设置分量数值 (setPenColorParamTo 严格接受菜单 ${m:...} 与数值 ${n:...})\npen.setPenColorParamTo(${m:\"brightness\"}, ${n:100})\n\n# 3. 改变分量数值 (changePenColorParamBy 严格接受菜单 ${m:...} 与增量 ${n:...})\npen.changePenColorParamBy(${m:\"saturation\"}, ${n:10})\n\n# 4. 设置笔触粗细 (setPenSizeTo 严格接受数值 ${n:...})\npen.setPenSizeTo(${n:4})\n```\n\n### 11.2 音乐扩展 (`music`) 示例\n```python\nimport music\n\n# 击打乐器：乐器代号与拍数\nmusic.playDrumForBeats(${m:1}, ${n:0.25})\n\n# 休止指定拍数\nmusic.restForBeats(${n:0.5})\n\n# 演奏音符：MIDI 音高 (0~127) 与拍数\nmusic.playNoteForBeats(${n:60}, ${n:0.5})\n\n# 设定乐器编号\nmusic.setInstrument(${m:1})\n```\n\n### 11.3 文字朗读扩展 (`text2speech`) 示例\n```python\nimport text2speech\n\ntext2speech.speakAndWait(${s:\"欢迎来到 AstraEditor！\"})\ntext2speech.setVoice(${m:\"ALTO\"})\ntext2speech.setLanguage(${m:\"zh-cn\"})\n```\n\n---\n\n## 12. 编译期诊断与错误规约\n\n在严格匹配原则下，编译器会在词法、语法与符号分析阶段实行就地拦截，输出确定性诊断信息。\n\n### 12.1 诊断错误分类\n1. **`SyntaxError` (语法结构错误)**：缺少冒号 `:`、缩进未对齐 4 的倍数、大括号定界符 `${` 未闭合。\n2. **`UnknownInstructionError` (未知积木错误)**：调用了不存在的积木指令或拼写错误的 Opcode。\n3. **`TypeMismatchError` (插槽类型冲突错误)**：实参标签与积木插槽的定义冲突（例如向 `${c:...}` 插槽传入了 `${n:50}`）。\n4. **`ArgumentCountError` (参数个数错误)**：传入实参数量少于或多于目标积木所定义的必需输入数量。\n5. **`UnimportedModuleError` (模块未导入错误)**：调用扩展方法时未在文件前部声明 `import <ext>`。\n\n### 12.2 错误输出格式规范\n编译器必须明确输出发生错误的行号、错误片段及修复建议，例如：\n\n```text\n[Scrathon CompileError]\nFile: \"Sprite1.py\", Line 14, Column 5\nCode: pen.setPenColorToColor(${n:50})\n      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nTypeMismatchError:\n  Block 'pen_setPenColorToColor' slot 'COLOR' expects a color token (${c:...}),\n  but received a number token (${n:...}).\n\nCorrect Syntax:\n  pen.setPenColorToColor(${c:\"#FF0000\"})\n```\n\n---\n\n## 13. 综合工程示例项目\n\n以下为一个完整的、可直接被编译器编译并在 Scratch 工作区中无损呈现的 Scrathon 脚本：\n\n```python\ntarget \"Player\"\nimport pen\nimport music\n\n# -------------------------------------------------------------\n# 1. 自定义积木定义：带类型参数与无刷新屏幕 (Warp)\n# -------------------------------------------------------------\n@custom_block(\"绘制多边形，边数 ${n:sides}，边长: ${n:length}，颜色: ${c:line_color}\", warp=True)\ndef draw_polygon(${n:sides}, ${n:length}, ${c:line_color}):\n    pen.setPenColorToColor(${c:line_color})\n    pen.penDown()\n    repeat(${n:sides}):\n        move(${n:length})\n        turn_right(${n:360 / sides})\n    pen.penUp()\n\n# -------------------------------------------------------------\n# 2. 绿旗主入口脚本\n# -------------------------------------------------------------\n@when_flag_clicked\ndef main():\n    # 数据与环境初始化\n    set_var(${v:\"score\"}, ${n:0})\n    show_variable(${v:\"score\"})\n    clear_graphic_effects()\n    set_size_to(${n:100})\n    go_to_xy(${n:0}, ${n:0})\n    \n    # 画布初始化\n    pen.clear()\n    pen.setPenSizeTo(${n:3})\n    \n    # 调用自定义函数绘制一个天蓝色六边形\n    draw_polygon(${n:6}, ${n:60}, ${c:\"#00E5FF\"})\n    \n    say_for_secs(${s:\"图形绘制完毕！按空格键跳跃。\"}, ${n:2})\n    \n    # 核心常驻循环\n    forever:\n        move(${n:4})\n        bounce_on_edge()\n        \n        # 碰撞与拾取逻辑\n        if ${b:touching(${m:\"_mouse_\"})}:\n            change_var(${v:\"score\"}, ${n:1})\n            start_sound(${m:\"pop\"})\n            \n        wait(${n:0.02})\n\n# -------------------------------------------------------------\n# 3. 按键控制与广播触发\n# -------------------------------------------------------------\n@when_key_pressed(${m:\"space\"})\ndef on_jump():\n    # 跳跃模拟\n    repeat(${n:8}):\n        change_y(${n:10})\n    repeat(${n:8}):\n        change_y(${n:-10})\n        \n    # 分数过关校验\n    if ${b:${v:\"score\"} >= 10}:\n        broadcast(${s:\"stage_clear\"})\n\n# -------------------------------------------------------------\n# 4. 广播事件监听\n# -------------------------------------------------------------\n@when_broadcast(${s:\"stage_clear\"})\ndef on_clear():\n    say(${s:\"恭喜通关！\"})\n    music.playNoteForBeats(${n:72}, ${n:0.5})\n    stop(${m:\"all\"})\n```\n\n---\n\n## 14. 编译器流水线设计参考\n\n在实现 Scrathon 编译器与反编译器时，推荐按三阶段流水线推进：\n\n1. **词法阶段 (Tokenizer / Lexer)**：\n   - 维护缩进栈（Indent Stack），将空格缩进转化为 `INDENT` 与 `DEDENT` 标记；\n   - 提取并严格验证 `${类型:内容}` 词元。\n2. **语法与抽象语法树阶段 (AST Parser)**：\n   - 解析 `@装饰器` 并识别帽子积木；\n   - 识别 `@custom_block` 并构建过程定义节点（含 Mutation 元数据）；\n   - 将 C 形块分支构建为 `body: [...]` 树形节点，消灭底层的 `next` 递归负担。\n3. **XML 发射阶段 (Scratch-Blocks XML Emitter)**：\n   - 将 AST 映射为符合 `scratch-blocks` 规范的原生 XML；\n   - 自动装配对应插槽的阴影积木（`<shadow type=\"math_number\">` 等）；\n   - 新脚本提交至 `Blockly.Xml.domToWorkspace`，原子化完成工作区渲染并保留 Ctrl+Z 撤销能力；\n   - 已有脚本的修改走 `agent/script-patcher.js` 的块级原位 patch，避免整段重建（详见 `ARCHITECTURE.md`）。\n";
 /* eslint-enable max-len */
 
 /***/ },
 
-/***/ "./src/addons/addons/astras-copilot/userscript.js"
-/*!********************************************************!*\
-  !*** ./src/addons/addons/astras-copilot/userscript.js ***!
-  \********************************************************/
+/***/ "./src/addons/addons/astras-copilot/ui/context-dial.js"
+/*!*************************************************************!*\
+  !*** ./src/addons/addons/astras-copilot/ui/context-dial.js ***!
+  \*************************************************************/
 (__unused_webpack_module, __webpack_exports__, __webpack_require__) {
 
 "use strict";
 __webpack_require__.r(__webpack_exports__);
 /* harmony export */ __webpack_require__.d(__webpack_exports__, {
-/* harmony export */   "default": () => (__WEBPACK_DEFAULT_EXPORT__)
+/* harmony export */   EFFORT_COLORS: () => (/* binding */ EFFORT_COLORS),
+/* harmony export */   EFFORT_LEVELS: () => (/* binding */ EFFORT_LEVELS),
+/* harmony export */   contextRatio: () => (/* binding */ contextRatio),
+/* harmony export */   createContextDial: () => (/* binding */ createContextDial),
+/* harmony export */   effortIndex: () => (/* binding */ effortIndex),
+/* harmony export */   formatPercent: () => (/* binding */ formatPercent),
+/* harmony export */   usageSegments: () => (/* binding */ usageSegments)
 /* harmony export */ });
-/* harmony import */ var _lib_tw_recolor_build_icon_svg__WEBPACK_IMPORTED_MODULE_0__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon.svg");
-/* harmony import */ var _lib_tw_recolor_build_icon_sidebar_svg__WEBPACK_IMPORTED_MODULE_1__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-sidebar.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-sidebar.svg");
-/* harmony import */ var _lib_tw_recolor_build_icon_bottom_svg__WEBPACK_IMPORTED_MODULE_2__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-bottom.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-bottom.svg");
-/* harmony import */ var _lib_tw_recolor_build_icon_setting_svg__WEBPACK_IMPORTED_MODULE_3__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-setting.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-setting.svg");
-/* harmony import */ var _lib_tw_recolor_build_icon_list_svg__WEBPACK_IMPORTED_MODULE_4__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-list.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-list.svg");
-/* harmony import */ var _lib_tw_recolor_build_icon_back_svg__WEBPACK_IMPORTED_MODULE_5__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-back.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-back.svg");
-/* harmony import */ var _lib_tw_recolor_build_icon_plus_svg__WEBPACK_IMPORTED_MODULE_6__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-plus.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-plus.svg");
-/* harmony import */ var _lib_tw_recolor_build_icon_rename_svg__WEBPACK_IMPORTED_MODULE_7__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-rename.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-rename.svg");
-/* harmony import */ var _lib_tw_recolor_build_icon_trash_svg__WEBPACK_IMPORTED_MODULE_8__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-trash.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-trash.svg");
-/* harmony import */ var _lib_tw_recolor_build_icon_more_svg__WEBPACK_IMPORTED_MODULE_9__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-more.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-more.svg");
-/* harmony import */ var _lib_tw_recolor_build_icon_build_svg__WEBPACK_IMPORTED_MODULE_10__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-build.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-build.svg");
-/* harmony import */ var _lib_tw_recolor_build_icon_plan_svg__WEBPACK_IMPORTED_MODULE_11__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-plan.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-plan.svg");
-/* harmony import */ var _lib_tw_recolor_build_icon_undo_svg__WEBPACK_IMPORTED_MODULE_12__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-undo.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-undo.svg");
-/* harmony import */ var _lib_tw_recolor_build_icon_retry_svg__WEBPACK_IMPORTED_MODULE_13__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-retry.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-retry.svg");
-/* harmony import */ var _lib_tw_recolor_build_icon_branch_svg__WEBPACK_IMPORTED_MODULE_14__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-branch.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-branch.svg");
-/* harmony import */ var _lib_tw_recolor_build_icon_diff_text_svg__WEBPACK_IMPORTED_MODULE_15__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-diff-text.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-diff-text.svg");
-/* harmony import */ var _lib_tw_recolor_build_icon_diff_blocks_svg__WEBPACK_IMPORTED_MODULE_16__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-diff-blocks.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-diff-blocks.svg");
-/* harmony import */ var _lib_tw_recolor_build_icon_exchange_svg__WEBPACK_IMPORTED_MODULE_17__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-exchange.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-exchange.svg");
-/* harmony import */ var _ui_side_bar_side_bar_js__WEBPACK_IMPORTED_MODULE_18__ = __webpack_require__(/*! ../../ui/side-bar/side-bar.js */ "./src/addons/ui/side-bar/side-bar.js");
-/* harmony import */ var _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_19__ = __webpack_require__(/*! ../../ui/bottom-panel/bottom-panel.js */ "./src/addons/ui/bottom-panel/bottom-panel.js");
-/* harmony import */ var _agent_client_js__WEBPACK_IMPORTED_MODULE_20__ = __webpack_require__(/*! ./agent/client.js */ "./src/addons/addons/astras-copilot/agent/client.js");
-/* harmony import */ var _agent_dsl_js__WEBPACK_IMPORTED_MODULE_21__ = __webpack_require__(/*! ./agent/dsl.js */ "./src/addons/addons/astras-copilot/agent/dsl.js");
-/* harmony import */ var _agent_markdown_js__WEBPACK_IMPORTED_MODULE_22__ = __webpack_require__(/*! ./agent/markdown.js */ "./src/addons/addons/astras-copilot/agent/markdown.js");
-/* harmony import */ var _agent_loop_js__WEBPACK_IMPORTED_MODULE_23__ = __webpack_require__(/*! ./agent/loop.js */ "./src/addons/addons/astras-copilot/agent/loop.js");
-/* harmony import */ var _agent_prompt_js__WEBPACK_IMPORTED_MODULE_24__ = __webpack_require__(/*! ./agent/prompt.js */ "./src/addons/addons/astras-copilot/agent/prompt.js");
-/* harmony import */ var _agent_tools_js__WEBPACK_IMPORTED_MODULE_25__ = __webpack_require__(/*! ./agent/tools.js */ "./src/addons/addons/astras-copilot/agent/tools.js");
-/* harmony import */ var _agent_scrathon_window_js__WEBPACK_IMPORTED_MODULE_26__ = __webpack_require__(/*! ./agent/scrathon/window.js */ "./src/addons/addons/astras-copilot/agent/scrathon/window.js");
-/* harmony import */ var _agent_scrathon_diff_js__WEBPACK_IMPORTED_MODULE_27__ = __webpack_require__(/*! ./agent/scrathon/diff.js */ "./src/addons/addons/astras-copilot/agent/scrathon/diff.js");
-/* harmony import */ var _agent_block_preview_js__WEBPACK_IMPORTED_MODULE_28__ = __webpack_require__(/*! ./agent/block-preview.js */ "./src/addons/addons/astras-copilot/agent/block-preview.js");
-/* harmony import */ var _agent_writer_js__WEBPACK_IMPORTED_MODULE_29__ = __webpack_require__(/*! ./agent/writer.js */ "./src/addons/addons/astras-copilot/agent/writer.js");
 function _slicedToArray(r, e) { return _arrayWithHoles(r) || _iterableToArrayLimit(r, e) || _unsupportedIterableToArray(r, e) || _nonIterableRest(); }
 function _nonIterableRest() { throw new TypeError("Invalid attempt to destructure non-iterable instance.\nIn order to be iterable, non-array objects must have a [Symbol.iterator]() method."); }
 function _unsupportedIterableToArray(r, a) { if (r) { if ("string" == typeof r) return _arrayLikeToArray(r, a); var t = {}.toString.call(r).slice(8, -1); return "Object" === t && r.constructor && (t = r.constructor.name), "Map" === t || "Set" === t ? Array.from(r) : "Arguments" === t || /^(?:Ui|I)nt(?:8|16|32)(?:Clamped)?Array$/.test(t) ? _arrayLikeToArray(r, a) : void 0; } }
@@ -10184,1519 +11558,482 @@ function _objectSpread(e) { for (var r = 1; r < arguments.length; r++) { var t =
 function _defineProperty(e, r, t) { return (r = _toPropertyKey(r)) in e ? Object.defineProperty(e, r, { value: t, enumerable: !0, configurable: !0, writable: !0 }) : e[r] = t, e; }
 function _toPropertyKey(t) { var i = _toPrimitive(t, "string"); return "symbol" == typeof i ? i : i + ""; }
 function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = t[Symbol.toPrimitive]; if (void 0 !== e) { var i = e.call(t, r || "default"); if ("object" != typeof i) return i; throw new TypeError("@@toPrimitive must return a primitive value."); } return ("string" === r ? String : Number)(t); }
+/**
+ * Context dial: a small ring under the composer that shows how much of the
+ * model's context window is in use. Clicking it opens a popover with the usage
+ * breakdown and the reasoning-effort slider.
+ *
+ * The ring only needs an SVG circumference trick: `pathLength="100"` makes
+ * `stroke-dashoffset` a percentage, so no trigonometry is involved.
+ */
 
+const SVG_NS = 'http://www.w3.org/2000/svg';
 
+/** Reasoning effort levels, in ascending strength. */
+const EFFORT_LEVELS = ['default', 'low', 'high', 'max'];
 
+/** Track colour per effort level: muted when off, vivid at max. */
+const EFFORT_COLORS = {
+  default: '#adb5bd',
+  low: '#4dabf7',
+  high: '#12b886',
+  max: '#845ef7'
+};
 
+/** Above this ratio the ring turns amber, above the second one it turns red. */
+const WARN_RATIO = 0.6;
+const DANGER_RATIO = 0.85;
 
+/**
+ * Share of the context window in use.
+ * @param {number} tokens Used tokens.
+ * @param {number} windowSize Context window size.
+ * @returns {number} Ratio between 0 and 1.
+ */
+const contextRatio = (tokens, windowSize) => {
+  const total = Number(windowSize);
+  const used = Number(tokens);
+  if (!Number.isFinite(total) || total <= 0) return 0;
+  if (!Number.isFinite(used) || used <= 0) return 0;
+  return Math.min(1, used / total);
+};
 
+/**
+ * Split a usage estimate into displayable segments.
+ * @param {object} usage Usage parts.
+ * @param {number} usage.system System prompt tokens.
+ * @param {number} usage.tools Tool schema tokens.
+ * @param {number} usage.messages Conversation tokens.
+ * @param {number} [total] Total to divide by (defaults to the sum of parts).
+ * @returns {Array<{key: string, tokens: number, ratio: number}>} Segments.
+ */
+const usageSegments = (usage, total) => {
+  const source = usage || {};
+  const parts = [{
+    key: 'system',
+    tokens: Math.max(0, Number(source.system) || 0)
+  }, {
+    key: 'tools',
+    tokens: Math.max(0, Number(source.tools) || 0)
+  }, {
+    key: 'messages',
+    tokens: Math.max(0, Number(source.messages) || 0)
+  }];
+  const sum = parts.reduce((acc, part) => acc + part.tokens, 0);
+  const divisor = Number(total) > 0 ? Number(total) : sum;
+  return parts.map(part => _objectSpread(_objectSpread({}, part), {}, {
+    ratio: divisor > 0 ? Math.min(1, part.tokens / divisor) : 0
+  }));
+};
 
+/**
+ * Format a ratio as a percentage string.
+ * @param {number} ratio Ratio between 0 and 1.
+ * @returns {string} Percentage, for example "17.8%".
+ */
+const formatPercent = ratio => {
+  const percent = Math.max(0, Math.min(1, Number(ratio) || 0)) * 100;
+  if (percent > 0 && percent < 0.1) return '<0.1%';
+  return "".concat(percent.toFixed(1), "%");
+};
 
+/**
+ * Index of a reasoning-effort level.
+ * @param {string} level Effort level.
+ * @returns {number} Index, 0 when unknown.
+ */
+const effortIndex = level => {
+  const index = EFFORT_LEVELS.indexOf(String(level || '').toLowerCase());
+  return index < 0 ? 0 : index;
+};
 
+/**
+ * Create the context dial and its popover.
+ * @param {object} options Options.
+ * @param {Function} options.msg Localization function.
+ * @param {Function} options.formatTokens Token count formatter.
+ * @param {Function} options.onEffortChange Called with the new effort level.
+ * @param {Function} [options.getEffort] Current effort level resolver.
+ * @returns {object} Dial controller.
+ */
+const createContextDial = _ref => {
+  let msg = _ref.msg,
+    formatTokens = _ref.formatTokens,
+    onEffortChange = _ref.onEffortChange,
+    getEffort = _ref.getEffort;
+  const format = typeof formatTokens === 'function' ? formatTokens : value => String(value);
+  let effort = typeof getEffort === 'function' ? getEffort() : 'default';
+  /** Last level reported to the caller, so a drag only notifies on changes. */
+  let lastNotified = effort;
+  let lastState = {
+    tokens: 0,
+    contextWindow: 0,
+    system: 0,
+    tools: 0,
+    messages: 0
+  };
+  const root = document.createElement('div');
+  root.className = 'sa-agent-context-dial';
+  const trigger = document.createElement('button');
+  trigger.type = 'button';
+  trigger.className = 'sa-agent-dial-trigger';
+  trigger.setAttribute('aria-haspopup', 'dialog');
+  trigger.setAttribute('aria-expanded', 'false');
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('class', 'sa-agent-dial-ring');
+  svg.setAttribute('aria-hidden', 'true');
+  const track = document.createElementNS(SVG_NS, 'circle');
+  track.setAttribute('class', 'sa-agent-dial-track');
+  track.setAttribute('cx', '12');
+  track.setAttribute('cy', '12');
+  track.setAttribute('r', '9');
+  track.setAttribute('fill', 'none');
+  track.setAttribute('stroke-width', '3');
+  const value = document.createElementNS(SVG_NS, 'circle');
+  value.setAttribute('class', 'sa-agent-dial-value');
+  value.setAttribute('cx', '12');
+  value.setAttribute('cy', '12');
+  value.setAttribute('r', '9');
+  value.setAttribute('fill', 'none');
+  value.setAttribute('stroke-width', '3');
+  value.setAttribute('pathLength', '100');
+  value.setAttribute('stroke-dasharray', '100');
+  value.setAttribute('stroke-dashoffset', '100');
+  svg.appendChild(track);
+  svg.appendChild(value);
 
+  // The trigger is ring-only so it can sit next to the send button; the exact
+  // numbers live in the tooltip, the aria-label and the popover.
+  trigger.appendChild(svg);
+  root.appendChild(trigger);
+  const popover = document.createElement('div');
+  popover.className = 'sa-agent-dial-popover';
+  popover.setAttribute('role', 'dialog');
+  popover.setAttribute('aria-modal', 'false');
+  popover.hidden = true;
+  const popoverHeader = document.createElement('div');
+  popoverHeader.className = 'sa-agent-dial-popover-header';
+  const popoverTitle = document.createElement('span');
+  popoverTitle.className = 'sa-agent-dial-popover-title';
+  popoverTitle.textContent = msg('context-dial-title');
+  const closeButton = document.createElement('button');
+  closeButton.type = 'button';
+  closeButton.className = 'sa-agent-dial-close';
+  closeButton.textContent = '×';
+  closeButton.title = msg('context-dial-close');
+  closeButton.setAttribute('aria-label', msg('context-dial-close'));
+  popoverHeader.appendChild(popoverTitle);
+  popoverHeader.appendChild(closeButton);
+  popover.appendChild(popoverHeader);
+  const summaryRow = document.createElement('div');
+  summaryRow.className = 'sa-agent-dial-summary';
+  const summaryPercent = document.createElement('strong');
+  summaryPercent.className = 'sa-agent-dial-summary-percent';
+  summaryPercent.textContent = '0%';
+  const summaryUsed = document.createElement('span');
+  summaryUsed.className = 'sa-agent-dial-summary-used';
+  summaryRow.appendChild(summaryPercent);
+  summaryRow.appendChild(summaryUsed);
+  popover.appendChild(summaryRow);
+  const sourceNote = document.createElement('div');
+  sourceNote.className = 'sa-agent-dial-source';
+  popover.appendChild(sourceNote);
+  const bar = document.createElement('div');
+  bar.className = 'sa-agent-dial-bar';
+  const barSegments = {
+    system: document.createElement('span'),
+    tools: document.createElement('span'),
+    messages: document.createElement('span')
+  };
+  for (const _ref2 of Object.entries(barSegments)) {
+    var _ref3 = _slicedToArray(_ref2, 2);
+    const key = _ref3[0];
+    const segment = _ref3[1];
+    segment.className = "sa-agent-dial-bar-segment sa-agent-dial-bar-".concat(key);
+    segment.style.flexGrow = '0';
+    bar.appendChild(segment);
+  }
+  popover.appendChild(bar);
+  const legend = document.createElement('div');
+  legend.className = 'sa-agent-dial-legend';
+  const legendValues = {};
+  for (const key of ['system', 'tools', 'messages']) {
+    const row = document.createElement('div');
+    row.className = 'sa-agent-dial-legend-row';
+    const dot = document.createElement('span');
+    dot.className = "sa-agent-dial-legend-dot sa-agent-dial-bar-".concat(key);
+    const name = document.createElement('span');
+    name.className = 'sa-agent-dial-legend-name';
+    name.textContent = msg("context-dial-".concat(key));
+    const amount = document.createElement('span');
+    amount.className = 'sa-agent-dial-legend-value';
+    amount.textContent = '0.0%';
+    row.appendChild(dot);
+    row.appendChild(name);
+    row.appendChild(amount);
+    legend.appendChild(row);
+    legendValues[key] = amount;
+  }
+  popover.appendChild(legend);
+  const effortBlock = document.createElement('div');
+  effortBlock.className = 'sa-agent-dial-effort-block';
+  const effortTitle = document.createElement('div');
+  effortTitle.className = 'sa-agent-dial-effort-title';
+  effortBlock.appendChild(effortTitle);
 
+  // The native range paints its own track and the thumb sits flush against the
+  // ends, so the bar and its inset are drawn by a wrapper. The input stays on
+  // top, transparent, and only provides the thumb and pointer handling.
+  const sliderTrack = document.createElement('div');
+  sliderTrack.className = 'sa-agent-dial-slider-track';
+  const sliderFill = document.createElement('div');
+  sliderFill.className = 'sa-agent-dial-slider-fill';
+  sliderTrack.appendChild(sliderFill);
+  const slider = document.createElement('input');
+  slider.type = 'range';
+  slider.className = 'sa-agent-dial-slider';
+  slider.min = '0';
+  slider.max = String(EFFORT_LEVELS.length - 1);
+  // Continuous internally so the thumb follows the pointer; the level is the
+  // rounded value, which keeps dragging smooth between the four stops.
+  slider.step = '0.01';
+  slider.value = String(effortIndex(effort));
+  slider.setAttribute('aria-label', msg('context-dial-effort'));
+  sliderTrack.appendChild(slider);
+  effortBlock.appendChild(sliderTrack);
+  const ticks = document.createElement('div');
+  ticks.className = 'sa-agent-dial-ticks';
+  const tickNodes = [];
+  for (const level of EFFORT_LEVELS) {
+    const tick = document.createElement('span');
+    tick.className = 'sa-agent-dial-tick';
+    tick.textContent = msg("context-dial-effort-".concat(level));
+    ticks.appendChild(tick);
+    tickNodes.push(tick);
+  }
+  effortBlock.appendChild(ticks);
+  popover.appendChild(effortBlock);
+  root.appendChild(popover);
 
+  /**
+   * Push the effort level into the trigger, slider and title.
+   * @param {string} level Effort level.
+   * @param {number} [fraction] Fill position 0..1, defaults to the stop itself.
+   */
+  const paintEffort = (level, fraction) => {
+    const index = effortIndex(level);
+    const current = EFFORT_LEVELS[index];
+    const label = msg("context-dial-effort-".concat(current));
+    effortTitle.textContent = msg('context-dial-effort-value', {
+      level: label
+    });
+    // A continuous drag passes a fraction, which must not snap the thumb back.
+    if (fraction === undefined && slider.value !== String(index)) slider.value = String(index);
+    // The filled part of the track gets stronger as the effort grows; the
+    // colour is inherited by the tick labels from the effort block.
+    const position = Number.isFinite(fraction) ? Math.max(0, Math.min(1, fraction)) : index / (EFFORT_LEVELS.length - 1);
+    sliderTrack.style.setProperty('--sa-agent-slider-value', String(position));
+    slider.dataset.effort = current;
+    effortBlock.style.setProperty('--sa-agent-slider-color', EFFORT_COLORS[current] || EFFORT_COLORS.default);
+    tickNodes.forEach((node, tickIndex) => {
+      node.classList.toggle('sa-agent-dial-tick-active', tickIndex === index);
+    });
+  };
 
+  /**
+   * Render a usage snapshot.
+   * @param {object} state Usage state.
+   */
+  const update = state => {
+    lastState = state || lastState;
+    const ratio = contextRatio(lastState.tokens, lastState.contextWindow);
+    const percentText = formatPercent(ratio);
+    summaryPercent.textContent = percentText;
+    value.setAttribute('stroke-dashoffset', String(100 - ratio * 100));
+    const level = ratio >= DANGER_RATIO ? 'danger' : ratio >= WARN_RATIO ? 'warn' : 'ok';
+    svg.classList.remove('sa-agent-dial-is-ok', 'sa-agent-dial-is-warn', 'sa-agent-dial-is-danger');
+    svg.classList.add("sa-agent-dial-is-".concat(level));
+    summaryUsed.textContent = msg('context-dial-used', {
+      used: format(lastState.tokens),
+      total: format(lastState.contextWindow)
+    });
+    sourceNote.textContent = msg(lastState.actual ? 'context-usage-actual' : 'context-usage-estimate', {
+      tokens: format(lastState.tokens),
+      messages: String(lastState.messageCount || 0)
+    });
+    const segments = usageSegments(lastState, lastState.tokens);
+    for (const segment of segments) {
+      const node = barSegments[segment.key];
+      node.style.flexGrow = String(segment.ratio);
+      node.style.display = segment.ratio > 0 ? '' : 'none';
+      legendValues[segment.key].textContent = formatPercent(segment.ratio);
+    }
+    syncTriggerLabel();
+  };
 
+  /**
+   * Keep the trigger tooltip in sync with the usage and the effort.
+   */
+  const syncTriggerLabel = () => {
+    const tooltip = msg('context-dial-trigger', {
+      percent: formatPercent(contextRatio(lastState.tokens, lastState.contextWindow)),
+      level: msg("context-dial-effort-".concat(effort))
+    });
+    trigger.title = tooltip;
+    trigger.setAttribute('aria-label', tooltip);
+  };
 
+  /**
+   * Current effort level.
+   * @returns {string} Level.
+   */
+  const getEffortLevel = () => effort;
 
+  /**
+   * Apply an effort level without notifying the caller.
+   * @param {string} level Level.
+   */
+  const setEffort = level => {
+    effort = EFFORT_LEVELS[effortIndex(level)];
+    lastNotified = effort;
+    paintEffort(effort);
+    syncTriggerLabel();
+  };
 
+  /**
+   * Place the popover next to the trigger, flipping above/below when needed.
+   * Fixed positioning keeps it visible inside the bottom panel, whose content
+   * box clips absolutely positioned children.
+   */
+  const reposition = () => {
+    if (popover.hidden) return;
+    const rect = trigger.getBoundingClientRect();
+    const width = popover.offsetWidth || 264;
+    const height = popover.offsetHeight || 240;
+    const margin = 8;
+    const left = Math.max(margin, Math.min(window.innerWidth - width - margin, rect.right - width));
+    let top = rect.top - height - margin;
+    if (top < margin) top = Math.min(window.innerHeight - height - margin, rect.bottom + margin);
+    popover.style.left = "".concat(Math.round(left), "px");
+    popover.style.top = "".concat(Math.round(Math.max(margin, top)), "px");
+  };
+  const open = () => {
+    if (!popover.hidden) return;
+    popover.hidden = false;
+    trigger.setAttribute('aria-expanded', 'true');
+    root.classList.add('sa-agent-dial-open');
+    reposition();
+  };
+  const close = () => {
+    if (popover.hidden) return;
+    popover.hidden = true;
+    trigger.setAttribute('aria-expanded', 'false');
+    root.classList.remove('sa-agent-dial-open');
+  };
+  const toggle = () => {
+    if (popover.hidden) open();else close();
+  };
 
+  /**
+   * Close the popover when the pointer lands outside the dial.
+   * @param {Node} node Event target.
+   */
+  const closeIfOutside = node => {
+    if (!popover.hidden && node && !root.contains(node)) close();
+  };
+  trigger.addEventListener('click', toggle);
+  closeButton.addEventListener('click', () => {
+    close();
+    trigger.focus();
+  });
+  slider.addEventListener('input', () => {
+    const raw = Number(slider.value);
+    const maxIndex = EFFORT_LEVELS.length - 1;
+    const position = Number.isFinite(raw) ? raw : 0;
+    const index = Math.max(0, Math.min(maxIndex, Math.round(position)));
+    const level = EFFORT_LEVELS[index];
+    effort = level;
+    paintEffort(level, position / maxIndex);
+    if (lastNotified !== level) {
+      lastNotified = level;
+      syncTriggerLabel();
+      if (typeof onEffortChange === 'function') onEffortChange(level);
+    }
+  });
+  popover.addEventListener('keydown', event => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      close();
+      trigger.focus();
+    }
+  });
+  paintEffort(effort);
+  update(lastState);
+  return {
+    element: root,
+    update,
+    setEffort,
+    getEffort: getEffortLevel,
+    open,
+    close,
+    reposition,
+    closeIfOutside,
+    isOpen: () => !popover.hidden
+  };
+};
 
+/***/ },
 
+/***/ "./src/addons/addons/astras-copilot/ui/diff-card.js"
+/*!**********************************************************!*\
+  !*** ./src/addons/addons/astras-copilot/ui/diff-card.js ***!
+  \**********************************************************/
+(__unused_webpack_module, __webpack_exports__, __webpack_require__) {
 
+"use strict";
+__webpack_require__.r(__webpack_exports__);
+/* harmony export */ __webpack_require__.d(__webpack_exports__, {
+/* harmony export */   DIFF_VIEW_BLOCKS: () => (/* binding */ DIFF_VIEW_BLOCKS),
+/* harmony export */   DIFF_VIEW_TEXT: () => (/* binding */ DIFF_VIEW_TEXT),
+/* harmony export */   createDiffCardRenderer: () => (/* binding */ createDiffCardRenderer)
+/* harmony export */ });
+function _slicedToArray(r, e) { return _arrayWithHoles(r) || _iterableToArrayLimit(r, e) || _unsupportedIterableToArray(r, e) || _nonIterableRest(); }
+function _nonIterableRest() { throw new TypeError("Invalid attempt to destructure non-iterable instance.\nIn order to be iterable, non-array objects must have a [Symbol.iterator]() method."); }
+function _unsupportedIterableToArray(r, a) { if (r) { if ("string" == typeof r) return _arrayLikeToArray(r, a); var t = {}.toString.call(r).slice(8, -1); return "Object" === t && r.constructor && (t = r.constructor.name), "Map" === t || "Set" === t ? Array.from(r) : "Arguments" === t || /^(?:Ui|I)nt(?:8|16|32)(?:Clamped)?Array$/.test(t) ? _arrayLikeToArray(r, a) : void 0; } }
+function _arrayLikeToArray(r, a) { (null == a || a > r.length) && (a = r.length); for (var e = 0, n = Array(a); e < a; e++) n[e] = r[e]; return n; }
+function _iterableToArrayLimit(r, l) { var t = null == r ? null : "undefined" != typeof Symbol && r[Symbol.iterator] || r["@@iterator"]; if (null != t) { var e, n, i, u, a = [], f = !0, o = !1; try { if (i = (t = t.call(r)).next, 0 === l) { if (Object(t) !== t) return; f = !1; } else for (; !(f = (e = i.call(t)).done) && (a.push(e.value), a.length !== l); f = !0); } catch (r) { o = !0, n = r; } finally { try { if (!f && null != t.return && (u = t.return(), Object(u) !== u)) return; } finally { if (o) throw n; } } return a; } }
+function _arrayWithHoles(r) { if (Array.isArray(r)) return r; }
+/**
+ * Diff card rendering: the text/blocks toggle, the ScratchBlocks preview and the
+ * in-chat diff cards. Extracted from the addon entry point so the userscript
+ * only wires state together.
+ */
 
-
-
-
-
-
-
-
-
-const PLUGIN_ID = 'astras-copilot';
-const CONFIG_KEY = 'astras-agent-config-v2';
-const HISTORY_KEY = 'astras-agent-history-v2';
-const CONVERSATIONS_KEY = 'astras-agent-conversations-v1';
-const POSITION_KEY = 'AEAstrasCopilotPosition';
-const WRITE_ENABLED_KEY = 'astras-agent-write-enabled-v1';
-const DIFF_VIEW_KEY = 'astras-agent-diff-view-v1';
 const DIFF_VIEW_TEXT = 'text';
 const DIFF_VIEW_BLOCKS = 'blocks';
-const MAX_HISTORY_MESSAGES = 40;
-const MAX_CONVERSATIONS = 30;
-const WIDE_LAYOUT_MIN_WIDTH = 560;
-const POSITION_TYPES = {
-  SIDEBAR: 'sidebar',
-  BOTTOM: 'bottom'
-};
-const DEFAULT_MODELS = ['gpt-4o-mini', 'gpt-4o', 'claude-3-7-sonnet', 'claude-3-5-sonnet', 'deepseek-chat', 'deepseek-reasoner'];
-const REASONING_EFFORTS = ['default', 'low', 'high', 'max'];
-const DEFAULT_CONFIG = {
-  apiUrl: 'https://api.openai.com/v1/chat/completions',
-  apiKey: '',
-  model: 'gpt-4o-mini',
-  models: DEFAULT_MODELS.join('\n'),
-  headers: {},
-  stream: true,
-  temperature: 0.2,
-  maxTokens: 3000,
-  retries: 2,
-  reasoningEffort: 'default',
-  streamIdleTimeoutMs: 30000
-};
 
 /**
- * Convert a full API URL to the base URL shown in the settings field.
- * @param {string} apiUrl API URL.
- * @returns {string} Base URL.
+ * Create the diff-card renderer.
+ * @param {object} options Options.
+ * @param {Function} options.msg Localization function.
+ * @param {object} options.vm Scratch VM.
+ * @param {Function} options.ensureBlockly Resolves the scratch-blocks namespace.
+ * @param {Function} options.getDiffViewMode Returns the preferred view mode.
+ * @param {Function} options.setDiffViewMode Remembers the preferred view mode.
+ * @param {object} options.icons Icons `{text, blocks}`.
+ * @param {Function} options.renderBlockPreview Renders Scrathon to SVG.
+ * @returns {object} Renderer.
  */
-const getApiBaseUrl = apiUrl => String(apiUrl || '').trim().replace(/\/+$/, '').replace(/\/chat\/completions$/i, '');
-
-/**
- * Convert the base URL entered by the user to a full chat-completions URL.
- * @param {string} baseUrl Base URL, for example https://api.example.com/v1.
- * @returns {string} Full endpoint.
- */
-const buildApiEndpoint = baseUrl => {
-  const value = String(baseUrl || '').trim().replace(/\/+$/, '');
-  if (!value) return DEFAULT_CONFIG.apiUrl;
-  if (/\/chat\/completions$/i.test(value)) return value;
-  if (/\/v\d+[a-z0-9.]*$/i.test(value)) return "".concat(value, "/chat/completions");
-  return "".concat(value, "/v1/chat/completions");
-};
-
-/**
- * Estimate a text's token count, treating CJK characters as one token each.
- * @param {string} text Text.
- * @returns {number} Estimated tokens.
- */
-const estimateTextTokens = text => {
-  const source = String(text || '');
-  if (!source) return 0;
-  const cjk = (source.match(/[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]/g) || []).length;
-  const rest = source.length - cjk;
-  return cjk + Math.ceil(rest / 4);
-};
-
-/**
- * Format a token count compactly.
- * @param {number} count Token count.
- * @returns {string} Formatted count.
- */
-const formatTokenCount = count => {
-  const value = Math.max(0, Number(count) || 0);
-  if (value >= 10000) return "".concat(Math.round(value / 1000), "k");
-  if (value >= 1000) return "".concat((value / 1000).toFixed(1), "k");
-  return String(value);
-};
-
-/**
- * Read the editor layout setting.
- * @returns {boolean} Whether the VSCode-style layout is enabled.
- */
-const isVSCodeLayoutEnabled = () => {
-  try {
-    const settings = JSON.parse(localStorage.getItem('AESettings') || '{}');
-    return settings.EnableVSCodeLayout === true;
-  } catch (error) {
-    return false;
-  }
-};
-
-/**
- * Load the saved docking position.
- * @returns {string} Saved position.
- */
-const loadPosition = () => {
-  try {
-    const saved = localStorage.getItem(POSITION_KEY);
-    if (saved === POSITION_TYPES.SIDEBAR && isVSCodeLayoutEnabled()) return POSITION_TYPES.SIDEBAR;
-    if (saved === POSITION_TYPES.BOTTOM) return POSITION_TYPES.BOTTOM;
-  } catch (error) {
-    // Use the default position.
-  }
-  return POSITION_TYPES.BOTTOM;
-};
-
-/**
- * Save the docking position.
- * @param {string} position New position.
- */
-const savePosition = position => {
-  try {
-    localStorage.setItem(POSITION_KEY, position);
-  } catch (error) {
-    // Ignore storage failures.
-  }
-};
-
-/**
- * Load write mode enabled state.
- * @returns {boolean} Whether write mode is enabled.
- */
-const loadWriteEnabled = () => {
-  try {
-    return localStorage.getItem(WRITE_ENABLED_KEY) === 'true';
-  } catch (error) {
-    return false;
-  }
-};
-
-/**
- * Save write mode enabled state.
- * @param {boolean} enabled Whether write mode is enabled.
- */
-const saveWriteEnabled = enabled => {
-  try {
-    localStorage.setItem(WRITE_ENABLED_KEY, enabled ? 'true' : 'false');
-  } catch (error) {
-    // Ignore storage failures.
-  }
-};
-
-/**
- * Load the preferred diff review view.
- * @returns {string} 'text' or 'blocks'.
- */
-const loadDiffViewMode = () => {
-  try {
-    return localStorage.getItem(DIFF_VIEW_KEY) === DIFF_VIEW_TEXT ? DIFF_VIEW_TEXT : DIFF_VIEW_BLOCKS;
-  } catch (error) {
-    return DIFF_VIEW_BLOCKS;
-  }
-};
-
-/**
- * Persist the preferred diff review view.
- * @param {string} mode 'text' or 'blocks'.
- */
-const saveDiffViewMode = mode => {
-  try {
-    localStorage.setItem(DIFF_VIEW_KEY, mode);
-  } catch (error) {
-    // Ignore storage failures.
-  }
-};
-
-/**
- * Load the agent configuration, migrating the API fields from the old AC format.
- * @returns {object} Agent configuration.
- */
-const loadConfig = () => {
-  let stored = null;
-  try {
-    stored = JSON.parse(localStorage.getItem(CONFIG_KEY) || 'null');
-  } catch (error) {
-    stored = null;
-  }
-  if (!stored || typeof stored !== 'object') {
-    try {
-      stored = {
-        apiUrl: localStorage.getItem('astras_apiUrl') || DEFAULT_CONFIG.apiUrl,
-        apiKey: localStorage.getItem('astras_apiKey') || '',
-        model: localStorage.getItem('astras_model') || DEFAULT_CONFIG.model,
-        headers: {}
-      };
-    } catch (error) {
-      stored = {};
-    }
-  }
-  return {
-    apiUrl: typeof stored.apiUrl === 'string' && stored.apiUrl ? stored.apiUrl : DEFAULT_CONFIG.apiUrl,
-    apiKey: typeof stored.apiKey === 'string' ? stored.apiKey : DEFAULT_CONFIG.apiKey,
-    model: typeof stored.model === 'string' && stored.model ? stored.model : DEFAULT_CONFIG.model,
-    models: typeof stored.models === 'string' && stored.models ? stored.models : DEFAULT_CONFIG.models,
-    headers: stored.headers && typeof stored.headers === 'object' && !Array.isArray(stored.headers) ? stored.headers : {},
-    stream: stored.stream !== false,
-    temperature: Number.isFinite(Number(stored.temperature)) ? Number(stored.temperature) : DEFAULT_CONFIG.temperature,
-    maxTokens: Number.isFinite(Number(stored.maxTokens)) ? Number(stored.maxTokens) : DEFAULT_CONFIG.maxTokens,
-    retries: Number.isFinite(Number(stored.retries)) ? Number(stored.retries) : DEFAULT_CONFIG.retries,
-    reasoningEffort: REASONING_EFFORTS.includes(stored.reasoningEffort) ? stored.reasoningEffort : 'default',
-    streamIdleTimeoutMs: Number.isFinite(Number(stored.streamIdleTimeoutMs)) ? Number(stored.streamIdleTimeoutMs) : DEFAULT_CONFIG.streamIdleTimeoutMs
-  };
-};
-
-/**
- * Save the agent configuration.
- * @param {object} config Agent configuration.
- */
-const saveConfig = config => {
-  try {
-    localStorage.setItem(CONFIG_KEY, JSON.stringify(config));
-  } catch (error) {
-    // Ignore storage failures.
-  }
-};
-
-/**
- * Normalize stored chat messages.
- * @param {Array<object>} messages Messages.
- * @returns {Array<object>} Filtered messages.
- */
-const normalizeMessages = messages => {
-  if (!Array.isArray(messages)) return [];
-  return messages.filter(message => message && (message.role === 'user' || message.role === 'assistant') && typeof message.content === 'string').slice(-MAX_HISTORY_MESSAGES);
-};
-
-/**
- * Create a conversation id.
- * @returns {string} Conversation id.
- */
-const createConversationId = () => "".concat(Date.now().toString(36), "-").concat(Math.random().toString(36).slice(2, 10));
-
-/**
- * Create a conversation.
- * @param {Array<object>} [messages] Messages.
- * @returns {object} Conversation.
- */
-const createConversation = function createConversation() {
-  let messages = arguments.length > 0 && arguments[0] !== undefined ? arguments[0] : [];
-  const now = Date.now();
-  return {
-    id: createConversationId(),
-    title: '',
-    createdAt: now,
-    updatedAt: now,
-    lastUsage: null,
-    messages: normalizeMessages(messages)
-  };
-};
-
-/**
- * Keep the active conversation and the most recent others.
- * @param {Array<object>} conversations Conversations.
- * @param {string} activeId Active conversation id.
- * @returns {Array<object>} Trimmed conversations.
- */
-const trimConversations = (conversations, activeId) => {
-  if (conversations.length <= MAX_CONVERSATIONS) return conversations;
-  const active = conversations.find(conversation => conversation.id === activeId);
-  const others = conversations.filter(conversation => conversation !== active).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, MAX_CONVERSATIONS - 1);
-  return active ? [active, ...others] : others;
-};
-
-/**
- * Load conversations, migrating the old single-history format when needed.
- * @returns {object} Conversation state.
- */
-const loadConversations = () => {
-  try {
-    const stored = JSON.parse(localStorage.getItem(CONVERSATIONS_KEY) || 'null');
-    if (stored && Array.isArray(stored.conversations)) {
-      const conversations = stored.conversations.filter(conversation => conversation && typeof conversation.id === 'string').map(conversation => ({
-        id: conversation.id,
-        title: typeof conversation.title === 'string' ? conversation.title : '',
-        createdAt: Number(conversation.createdAt) || Date.now(),
-        updatedAt: Number(conversation.updatedAt) || Number(conversation.createdAt) || Date.now(),
-        lastUsage: conversation.lastUsage && typeof conversation.lastUsage === 'object' ? conversation.lastUsage : null,
-        messages: normalizeMessages(conversation.messages)
-      }));
-      if (conversations.length > 0) {
-        const activeId = conversations.some(conversation => conversation.id === stored.activeId) ? stored.activeId : conversations[0].id;
-        return {
-          conversations: trimConversations(conversations, activeId),
-          activeId
-        };
-      }
-    }
-  } catch (error) {
-    // Fall through to migration or a fresh conversation.
-  }
-  let legacyMessages = [];
-  try {
-    const legacy = JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]');
-    if (Array.isArray(legacy)) legacyMessages = normalizeMessages(legacy);
-  } catch (error) {
-    legacyMessages = [];
-  }
-  const conversation = createConversation(legacyMessages);
-  const migrated = {
-    conversations: [conversation],
-    activeId: conversation.id
-  };
-  if (legacyMessages.length > 0) {
-    try {
-      localStorage.setItem(CONVERSATIONS_KEY, JSON.stringify(migrated));
-      localStorage.removeItem(HISTORY_KEY);
-    } catch (error) {
-      // Keep the legacy history if the migrated state could not be saved.
-    }
-  }
-  return migrated;
-};
-
-/**
- * Persist conversation state.
- * @param {object} state Conversation state.
- */
-const saveConversations = state => {
-  try {
-    localStorage.setItem(CONVERSATIONS_KEY, JSON.stringify(state));
-  } catch (error) {
-    // Ignore storage failures.
-  }
-};
-
-/**
- * Render Markdown safely into a message bubble.
- * @param {HTMLElement} container Message container.
- * @param {string} content Message content.
- */
-const renderFormattedContent = (container, content) => {
-  container.appendChild((0,_agent_markdown_js__WEBPACK_IMPORTED_MODULE_22__.renderMarkdown)(content));
-};
-
-/**
- * Create an image element from a recolorable icon.
- * @param {Function} iconSource Icon source factory.
- * @param {string} className Image class name.
- * @returns {HTMLImageElement} Icon image.
- */
-const createIcon = (iconSource, className) => {
-  const image = document.createElement('img');
-  image.className = "sa-agent-icon ".concat(className || '').trim();
-  image.src = typeof iconSource === 'function' ? iconSource() : iconSource;
-  image.draggable = false;
-  image.alt = '';
-  return image;
-};
-
-/**
- * Initialize the Astra Copilot addon.
- * @param {object} addon Addon API.
- * @param {Function} msg Localization function.
- */
-/* harmony default export */ const __WEBPACK_DEFAULT_EXPORT__ = (async _ref => {
-  let addon = _ref.addon,
-    msg = _ref.msg;
-  const vm = addon.tab.traps.vm;
-  await new Promise(resolve => {
-    if (vm.editingTarget) return resolve();
-    vm.runtime.once('PROJECT_LOADED', resolve);
-  });
-  let config = loadConfig();
-  const storedConversations = loadConversations();
-  let conversations = storedConversations.conversations;
-  let activeConversationId = storedConversations.activeId;
-  const initialConversation = conversations.find(conversation => conversation.id === activeConversationId) || conversations[0];
-  activeConversationId = initialConversation.id;
-  let chatMessages = initialConversation.messages;
-  let lastUsage = initialConversation.lastUsage || null;
-  let currentPosition = loadPosition();
-  let busy = false;
-  let requestGeneration = 0;
-  let activeController = null;
-  let focusFrame = 0;
-  let tabBar = null;
-  let tabBarPromise = null;
-  let tabBarWatcherActive = true;
-  let tabBarWatcherRunning = false;
-  let chatContainer = null;
-  let headerElement = null;
-  let chatContentElement = null;
-  let messagesElement = null;
-  let headingTextElement = null;
-  let conversationListElement = null;
-  let conversationListButton = null;
-  let conversationListIcon = null;
-  let newConversationButton = null;
-  let conversationLayoutObserver = null;
-  let isWideLayout = false;
-  let conversationPaneOpen = false;
-  let pendingDeleteId = null;
-  let sessionMenu = null;
-  let statusRow = null;
-  let statusElement = null;
-  let inputElement = null;
-  let sendButton = null;
-  let stopButton = null;
-  let positionSwitchElement = null;
-  let rotatePositionButton = null;
-  let rotatePositionIcon = null;
-  let positionPopup = null;
-  let positionPopupTimeout = null;
-  let positionSidebarButton = null;
-  let positionBottomButton = null;
-  let sidebarToggleButton = null;
-  let bottomToggleButton = null;
-  let settingsPanel = null;
-  let scrathonWindow = null;
-  let settingsErrorElement = null;
-  let apiUrlInput = null;
-  let apiUrlHint = null;
-  let apiKeyInput = null;
-  let headersInput = null;
-  let streamInput = null;
-  let autoApproveInput = null;
-  let capabilitySelect = null;
-  let requestPreviewElement = null;
-  let requestPreviewTimer = 0;
-  let autoApproveTools = false;
-  let modeButton = null;
-  let modelSelectElement = null;
-  let modelsInput = null;
-  let writeEnabled = loadWriteEnabled();
-  let diffViewMode = loadDiffViewMode();
-  const approvedConversations = new Set();
-  let temperatureInput = null;
-  let maxTokensInput = null;
-  let retriesInput = null;
-  let contextElement = null;
-  let compressButton = null;
-  let compressController = null;
-  let compressRequestId = 0;
-  let compressing = false;
-  let autoScrollEnabled = true;
-  let liveTrace = [];
-  let liveParts = [];
-  let liveTraceElement = null;
-  const disclosureElements = new WeakMap();
-  const approvalResolvers = new Map();
-  let streamingText = '';
-  let streamingReasoning = '';
-  let streamingReasoningElement = null;
-  let streamingReasoningBody = null;
-  let streamingSanitize = true;
-  let streamingRow = null;
-  let streamingBubble = null;
-  let streamingRenderFrame = 0;
-
-  /**
-   * Find a conversation by id.
-   * @param {string} id Conversation id.
-   * @returns {object|undefined} Conversation.
-   */
-  const findConversation = id => conversations.find(conversation => conversation.id === id);
-
-  /**
-   * Build a short conversation title from a user message.
-   * @param {string} text Message text.
-   * @returns {string} Title.
-   */
-  const makeConversationTitle = text => String(text || '').replace(/\s+/g, ' ').trim().slice(0, 40);
-
-  /**
-   * Persist conversations, keeping the active one and the most recent others.
-   */
-  const persistConversations = () => {
-    saveConversations({
-      activeId: activeConversationId,
-      conversations
-    });
-  };
-
-  /**
-   * Save the active conversation and its conversation metadata.
-   */
-  const saveCurrentHistory = () => {
-    const conversation = findConversation(activeConversationId);
-    if (!conversation) return;
-    if (chatMessages.length > MAX_HISTORY_MESSAGES) {
-      chatMessages = chatMessages.slice(-MAX_HISTORY_MESSAGES);
-    }
-    conversation.messages = chatMessages;
-    if (!conversation.title) {
-      const firstUser = chatMessages.find(message => message.role === 'user' && typeof message.content === 'string' && message.content.trim());
-      if (firstUser) conversation.title = makeConversationTitle(firstUser.content);
-    }
-    conversation.updatedAt = Date.now();
-    persistConversations();
-    renderConversationList();
-  };
-
-  /**
-   * Show a trailing status bubble in the conversation's scrolling timeline.
-   * @param {string} text Status text.
-   * @param {boolean} [isError] Whether this is an error status.
-   */
-  const setStatus = function setStatus(text) {
-    let isError = arguments.length > 1 && arguments[1] !== undefined ? arguments[1] : false;
-    if (!statusElement || !messagesElement) return;
-    const stick = isNearBottom() || autoScrollEnabled;
-    statusElement.textContent = text || '';
-    statusElement.classList.toggle('sa-agent-status-error', Boolean(isError));
-    statusElement.setAttribute('role', isError ? 'alert' : 'status');
-    if (text) messagesElement.appendChild(statusRow);else statusRow.remove();
-    if (stick) scrollToBottom();
-  };
-
-  /**
-   * Get the list of configured model names.
-   * @returns {Array<string>} Model names.
-   */
-  const getConfiguredModels = () => {
-    const raw = String(config.models || '').trim();
-    const list = raw ? raw.split(/[\n,]+/).map(item => item.trim()).filter(Boolean) : [];
-    if (config.model && !list.includes(config.model)) {
-      list.unshift(config.model);
-    }
-    if (!list.length) {
-      list.push('gpt-4o-mini');
-    }
-    return [...new Set(list)];
-  };
-
-  /**
-   * Update the model selector dropdown in the composer toolbar.
-   */
-  const updateModelSelector = () => {
-    if (!modelSelectElement) return;
-    const models = getConfiguredModels();
-    modelSelectElement.innerHTML = '';
-    for (const m of models) {
-      const option = document.createElement('option');
-      option.value = m;
-      option.textContent = m;
-      if (m === config.model) option.selected = true;
-      modelSelectElement.appendChild(option);
-    }
-    modelSelectElement.value = config.model;
-  };
-
-  /**
-   * Update the mode button UI state (Build / Plan).
-   */
-  const updateModeUI = () => {
-    if (modeButton) {
-      modeButton.className = "sa-agent-mode-button ".concat(writeEnabled ? 'sa-agent-mode-build' : 'sa-agent-mode-plan');
-      modeButton.innerHTML = '';
-      const modeIcon = createIcon(writeEnabled ? _lib_tw_recolor_build_icon_build_svg__WEBPACK_IMPORTED_MODULE_10__["default"] : _lib_tw_recolor_build_icon_plan_svg__WEBPACK_IMPORTED_MODULE_11__["default"], 'sa-agent-mode-icon');
-      const modeText = document.createElement('span');
-      modeText.textContent = writeEnabled ? msg('mode-build') : msg('mode-plan');
-      modeButton.appendChild(modeIcon);
-      modeButton.appendChild(modeText);
-      modeButton.title = writeEnabled ? msg('mode-switch-build') : msg('mode-switch-plan');
-      modeButton.setAttribute('aria-label', modeButton.title);
-    }
-  };
-
-  /**
-   * Update the enablement of the composer controls.
-   */
-  const updateComposer = () => {
-    if (!inputElement || !sendButton || !stopButton) return;
-    sendButton.disabled = busy || compressing || inputElement.value.trim().length === 0;
-    stopButton.style.display = busy ? 'inline-flex' : 'none';
-    if (compressButton) compressButton.disabled = busy || compressing;
-    updateModeUI();
-  };
-
-  /**
-   * Estimate the tokens currently sent to the model.
-   * @returns {object} Estimated token count and message count.
-   */
-  const estimateContextUsage = () => {
-    const history = chatMessages.filter(message => message && (message.role === 'user' || message.role === 'assistant') && typeof message.content === 'string' && message.content.trim()).slice(-_agent_loop_js__WEBPACK_IMPORTED_MODULE_23__.MAX_CONTEXT_MESSAGES);
-    let tokens = estimateTextTokens((0,_agent_prompt_js__WEBPACK_IMPORTED_MODULE_24__.buildSystemPrompt)()) + estimateTextTokens(JSON.stringify(_agent_tools_js__WEBPACK_IMPORTED_MODULE_25__.TOOL_DEFINITIONS));
-    for (const message of history) {
-      tokens += estimateTextTokens(message.content) + 4;
-    }
-    return {
-      tokens,
-      messages: history.length
-    };
-  };
-
-  /**
-   * Update the context usage indicator.
-   */
-  const updateContextUsage = () => {
-    if (!contextElement) return;
-    const estimate = estimateContextUsage();
-    const actualTokens = lastUsage && Number.isFinite(Number(lastUsage.prompt_tokens)) ? Number(lastUsage.prompt_tokens) : null;
-    const tokens = actualTokens === null ? estimate.tokens : actualTokens;
-    contextElement.textContent = msg(actualTokens === null ? 'context-usage-estimate' : 'context-usage-actual', {
-      tokens: formatTokenCount(tokens),
-      messages: String(estimate.messages)
-    });
-    if (compressButton) {
-      compressButton.style.display = estimate.messages >= 4 ? '' : 'none';
-      compressButton.disabled = busy || compressing;
-    }
-  };
-
-  /**
-   * Cancel an in-flight context compression.
-   */
-  const cancelCompression = () => {
-    if (!compressing) return;
-    compressRequestId++;
-    if (compressController) compressController.abort();
-    compressController = null;
-    compressing = false;
-    updateComposer();
-    updateContextUsage();
-  };
-
-  /**
-   * Compress the conversation into a summary plus the latest messages.
-   * @returns {Promise<void>} Completion promise.
-   */
-  const compressContext = async () => {
-    if (busy || compressing) return;
-    const history = chatMessages.filter(message => message && (message.role === 'user' || message.role === 'assistant') && typeof message.content === 'string' && message.content.trim());
-    if (history.length < 4) return;
-    const conversationId = activeConversationId;
-    const requestId = ++compressRequestId;
-    const controller = new AbortController();
-    compressController = controller;
-    compressing = true;
-    updateComposer();
-    setStatus(msg('status-compressing'));
-    try {
-      const response = await (0,_agent_client_js__WEBPACK_IMPORTED_MODULE_20__.callChatCompletion)({
-        config: _objectSpread(_objectSpread({}, config), {}, {
-          stream: false
-        }),
-        messages: [{
-          role: 'system',
-          content: 'Summarize this Scratch coding conversation for future context. Preserve the user goals, confirmed project facts, decisions, unresolved questions, and any code or block sequences that matter. Be concise and keep the same language as the conversation. Return only the summary.'
-        }, ...history.map(message => ({
-          role: message.role,
-          content: message.content
-        }))],
-        signal: controller.signal,
-        onRetry: info => setStatus(msg('status-retrying', {
-          attempt: Number(info.attempt) || 1,
-          max: Number(info.max) || 1
-        }))
-      });
-      if (requestId !== compressRequestId || conversationId !== activeConversationId) return;
-      const summary = String(response.content || '').trim();
-      if (!summary) throw new Error('The model returned an empty summary.');
-      const conversation = findConversation(conversationId);
-      // eslint-disable-next-line require-atomic-updates
-      chatMessages = [{
-        role: 'assistant',
-        content: "".concat(msg('context-summary-prefix'), "\n\n").concat(summary.slice(0, 6000)),
-        compressed: true
-      }, ...history.slice(-4)];
-      lastUsage = null;
-      if (conversation) {
-        conversation.messages = chatMessages;
-        conversation.lastUsage = null;
-        conversation.updatedAt = Date.now();
-      }
-      saveCurrentHistory();
-      renderMessages();
-      updateContextUsage();
-      setStatus(msg('status-compressed'));
-    } catch (error) {
-      if (requestId !== compressRequestId) return;
-      if (error && error.name === 'AbortError') return;
-      setStatus("".concat(msg('error-prefix'), " ").concat(error && error.message ? error.message : String(error)), true);
-    } finally {
-      if (requestId === compressRequestId) {
-        // eslint-disable-next-line require-atomic-updates
-        compressing = false;
-        compressController = null;
-        updateComposer();
-        updateContextUsage();
-      }
-    }
-  };
-
-  /**
-   * Grow the composer input up to its maximum height, then scroll.
-   */
-  const resizeInput = () => {
-    if (!inputElement) return;
-    if (!inputElement.value) {
-      inputElement.style.height = '20px';
-      inputElement.style.overflowY = 'hidden';
-      return;
-    }
-    inputElement.style.height = 'auto';
-    const styles = window.getComputedStyle(inputElement);
-    const maxHeight = parseFloat(styles.maxHeight);
-    const borderHeight = Math.max(0, inputElement.offsetHeight - inputElement.clientHeight);
-    const contentHeight = inputElement.scrollHeight + borderHeight;
-    const nextHeight = Number.isFinite(maxHeight) ? Math.min(contentHeight, maxHeight) : contentHeight;
-    inputElement.style.height = "".concat(Math.max(20, nextHeight), "px");
-    inputElement.style.overflowY = contentHeight > nextHeight ? 'auto' : 'hidden';
-    scrollToBottom();
-  };
-  const TOOL_LABELS = {
-    get_project_summary: msg('tool-get-project-summary'),
-    list_targets: msg('tool-list-targets'),
-    get_target: msg('tool-get-target'),
-    list_scripts: msg('tool-list-scripts'),
-    get_script: msg('tool-get-script'),
-    search_blocks: msg('tool-search-blocks'),
-    get_extension_source: msg('tool-get-extension-source'),
-    get_runtime_state: msg('tool-get-runtime-state'),
-    search_web: msg('tool-search-web'),
-    fetch_url: msg('tool-fetch-url'),
-    block_catalog: msg('tool-block-catalog'),
-    apply_scripts: msg('tool-apply-scripts'),
-    delete_scripts: msg('tool-delete-scripts'),
-    create_variable: msg('tool-create-variable'),
-    rename_target: msg('tool-rename-target')
-  };
-
-  /** Tools that modify the project (approval prompt wording differs). */
-  const WRITE_TOOL_SET = new Set(['apply_scripts', 'delete_scripts', 'create_variable', 'rename_target']);
-
-  /**
-   * Get a localized tool name.
-   * @param {string} name Tool name.
-   * @returns {string} Localized label.
-   */
-  const getToolLabel = name => TOOL_LABELS[name] || name;
-
-  /**
-   * Whether a scrollable element is scrolled near its bottom.
-   * @param {?HTMLElement} element Scrollable element.
-   * @param {number} [threshold] Distance in pixels.
-   * @returns {boolean} Near bottom.
-   */
-  const isElementNearBottom = function isElementNearBottom(element) {
-    let threshold = arguments.length > 1 && arguments[1] !== undefined ? arguments[1] : 40;
-    if (!element) return true;
-    return element.scrollHeight - element.scrollTop - element.clientHeight < threshold;
-  };
-
-  /**
-   * Whether the message list is scrolled near the bottom.
-   * @returns {boolean} Near bottom.
-   */
-  const isNearBottom = () => isElementNearBottom(messagesElement);
-
-  /**
-   * Scroll the message list to the bottom when auto-scroll is enabled.
-   * @param {boolean} [force] Re-enable auto-scroll and jump to the bottom.
-   */
-  const scrollToBottom = function scrollToBottom() {
-    let force = arguments.length > 0 && arguments[0] !== undefined ? arguments[0] : false;
-    if (!messagesElement) return;
-    if (force) autoScrollEnabled = true;
-    if (!autoScrollEnabled) return;
-    messagesElement.scrollTop = messagesElement.scrollHeight;
-  };
-
-  /**
-   * Update auto-scroll based on the user's scroll position.
-   */
-  const updateAutoScroll = () => {
-    autoScrollEnabled = isNearBottom();
-  };
-
-  /**
-   * Get a conversation's display title.
-   * @param {object} conversation Conversation.
-   * @returns {string} Display title.
-   */
-  const getConversationTitle = conversation => {
-    if (!conversation) return msg('conversation-untitled');
-    if (conversation.title) return conversation.title;
-    const firstUser = conversation.messages.find(message => message.role === 'user' && typeof message.content === 'string' && message.content.trim());
-    return firstUser ? makeConversationTitle(firstUser.content) : msg('conversation-untitled');
-  };
-
-  /**
-   * Show the active conversation title in the panel header.
-   */
-  const updateHeaderTitle = () => {
-    if (!headingTextElement) return;
-    const title = getConversationTitle(findConversation(activeConversationId));
-    headingTextElement.textContent = title;
-    headingTextElement.title = title;
-  };
-
-  /**
-   * Update the narrow-layout conversation overlay and its toggle button.
-   */
-  const updateConversationPane = () => {
-    if (!chatContainer) return;
-    const open = !isWideLayout && conversationPaneOpen;
-    chatContainer.classList.toggle('sa-agent-conversation-open', open);
-    if (conversationListButton) {
-      const label = open ? msg('conversation-back') : msg('conversation-list');
-      if (conversationListIcon) conversationListIcon.src = open ? (0,_lib_tw_recolor_build_icon_back_svg__WEBPACK_IMPORTED_MODULE_5__["default"])() : (0,_lib_tw_recolor_build_icon_list_svg__WEBPACK_IMPORTED_MODULE_4__["default"])();
-      conversationListButton.title = label;
-      conversationListButton.setAttribute('aria-label', label);
-      conversationListButton.setAttribute('aria-expanded', String(open));
-    }
-  };
-
-  /**
-   * Switch between the split-pane and overlay conversation layouts.
-   */
-  const updateConversationLayout = () => {
-    if (!chatContainer) return;
-    const wide = chatContainer.clientWidth >= WIDE_LAYOUT_MIN_WIDTH;
-    isWideLayout = wide;
-    if (wide) conversationPaneOpen = false;
-    chatContainer.classList.toggle('sa-agent-wide', wide);
-    chatContainer.classList.toggle('sa-agent-narrow', !wide);
-    updateConversationPane();
-    requestAnimationFrame(() => scrollToBottom());
-  };
-
-  /**
-   * Toggle the conversation overlay in narrow layouts.
-   */
-  const toggleConversationPane = () => {
-    if (isWideLayout) return;
-    conversationPaneOpen = !conversationPaneOpen;
-    updateConversationPane();
-    if (conversationPaneOpen) {
-      renderConversationList();
-    } else if (inputElement) {
-      inputElement.focus();
-    }
-  };
-
-  /**
-   * Close the conversation overlay in narrow layouts.
-   */
-  const closeConversationPane = () => {
-    if (!conversationPaneOpen) return;
-    conversationPaneOpen = false;
-    updateConversationPane();
-    if (inputElement) inputElement.focus();
-  };
-
-  /**
-   * Create a clickable conversation title.
-   * @param {object} conversation Conversation.
-   * @returns {HTMLButtonElement} Title button.
-   */
-  const createConversationTitleButton = conversation => {
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'sa-agent-conversation-item-title';
-    const title = getConversationTitle(conversation);
-    button.textContent = title;
-    button.title = title;
-    button.addEventListener('click', () => {
-      if (conversation.id === activeConversationId) {
-        closeConversationPane();
-        return;
-      }
-      switchConversation(conversation.id);
-    });
-    return button;
-  };
-
-  /**
-   * Rename a conversation inline.
-   * @param {object} conversation Conversation.
-   * @param {HTMLButtonElement} titleButton Title button to replace.
-   */
-  const startRenamingConversation = (conversation, titleButton) => {
-    if (!titleButton || !titleButton.parentNode) return;
-    const input = document.createElement('input');
-    input.type = 'text';
-    input.className = 'sa-agent-conversation-rename';
-    input.value = getConversationTitle(conversation);
-    input.setAttribute('aria-label', msg('conversation-rename'));
-    let finished = false;
-    const finish = save => {
-      if (finished) return;
-      finished = true;
-      const value = save ? input.value.trim() : '';
-      if (value) {
-        conversation.title = value;
-        persistConversations();
-      }
-      const replacement = createConversationTitleButton(conversation);
-      if (input.parentNode) input.parentNode.replaceChild(replacement, input);
-      updateHeaderTitle();
-    };
-    input.addEventListener('keydown', event => {
-      if (event.key === 'Enter') {
-        event.preventDefault();
-        finish(true);
-      } else if (event.key === 'Escape') {
-        event.preventDefault();
-        finish(false);
-      }
-    });
-    input.addEventListener('blur', () => finish(true));
-    titleButton.parentNode.replaceChild(input, titleButton);
-    input.focus();
-    input.select();
-  };
-
-  /**
-   * Delete a conversation.
-   * @param {string} id Conversation id.
-   */
-  const deleteConversation = id => {
-    const conversation = findConversation(id);
-    if (!conversation) return;
-    pendingDeleteId = null;
-    approvedConversations.delete(id);
-    const wasActive = conversation.id === activeConversationId;
-    cancelCompression();
-    if (wasActive && busy) stopRequest();
-    const index = conversations.findIndex(item => item.id === id);
-    conversations = conversations.filter(item => item.id !== id);
-    if (wasActive) {
-      const next = conversations[Math.min(index, conversations.length - 1)] || conversations[0];
-      if (next) {
-        activeConversationId = next.id;
-        chatMessages = next.messages;
-        lastUsage = next.lastUsage || null;
-      } else {
-        const replacement = createConversation([]);
-        conversations = [replacement];
-        activeConversationId = replacement.id;
-        chatMessages = replacement.messages;
-        lastUsage = null;
-      }
-      liveTrace = [];
-      liveParts = [];
-      liveTraceElement = null;
-      clearStreaming();
-      renderMessages();
-      updateContextUsage();
-      setStatus('');
-      requestAnimationFrame(() => scrollToBottom(true));
-    }
-    persistConversations();
-    renderConversationList();
-  };
-
-  /**
-   * Populate the conversation list.
-   */
-  const renderConversationList = () => {
-    if (!conversationListElement) return;
-    const scrollTop = conversationListElement.scrollTop;
-    const ordered = conversations.slice().sort((a, b) => b.updatedAt - a.updatedAt);
-    conversationListElement.textContent = '';
-    const renderConversationItem = conversation => {
-      const item = document.createElement('div');
-      item.className = 'sa-agent-conversation-item';
-      item.setAttribute('role', 'listitem');
-      item.setAttribute('aria-current', conversation.id === activeConversationId ? 'true' : 'false');
-      if (conversation.id === activeConversationId) item.classList.add('sa-agent-conversation-item-active');
-      const titleButton = createConversationTitleButton(conversation);
-      const actions = document.createElement('div');
-      actions.className = 'sa-agent-conversation-item-actions';
-      const renameButton = document.createElement('button');
-      renameButton.type = 'button';
-      renameButton.className = 'sa-agent-conversation-action';
-      renameButton.appendChild(createIcon(_lib_tw_recolor_build_icon_rename_svg__WEBPACK_IMPORTED_MODULE_7__["default"], 'sa-agent-conversation-action-icon'));
-      renameButton.title = msg('conversation-rename');
-      renameButton.setAttribute('aria-label', msg('conversation-rename'));
-      renameButton.addEventListener('click', event => {
-        event.stopPropagation();
-        startRenamingConversation(conversation, item.querySelector('.sa-agent-conversation-item-title'));
-      });
-      const deleteButton = document.createElement('button');
-      deleteButton.type = 'button';
-      deleteButton.className = 'sa-agent-conversation-action';
-      deleteButton.appendChild(createIcon(_lib_tw_recolor_build_icon_trash_svg__WEBPACK_IMPORTED_MODULE_8__["default"], 'sa-agent-conversation-action-icon'));
-      deleteButton.title = msg('conversation-delete');
-      deleteButton.setAttribute('aria-label', msg('conversation-delete'));
-      deleteButton.addEventListener('click', event => {
-        event.stopPropagation();
-        pendingDeleteId = conversation.id;
-        renderConversationList();
-        const cancel = conversationListElement.querySelector('.sa-agent-delete-cancel');
-        if (cancel) cancel.focus();
-      });
-      actions.appendChild(renameButton);
-      actions.appendChild(deleteButton);
-      item.appendChild(titleButton);
-      item.appendChild(actions);
-      if (pendingDeleteId === conversation.id) {
-        item.classList.add('sa-agent-conversation-item-confirming');
-        const confirmation = document.createElement('div');
-        confirmation.className = 'sa-agent-delete-confirm';
-        confirmation.setAttribute('role', 'group');
-        const prompt = document.createElement('div');
-        prompt.textContent = msg('conversation-delete-confirm', {
-          title: getConversationTitle(conversation)
-        });
-        confirmation.appendChild(prompt);
-        const buttons = document.createElement('div');
-        buttons.className = 'sa-agent-delete-actions';
-        const cancel = document.createElement('button');
-        cancel.type = 'button';
-        cancel.className = 'sa-agent-tool-approval-button sa-agent-delete-cancel';
-        cancel.textContent = msg('cancel');
-        const dismiss = () => {
-          pendingDeleteId = null;
-          renderConversationList();
-          const restored = Array.from(conversationListElement.children).find(element => element.dataset.conversationId === conversation.id);
-          if (restored) restored.querySelector('.sa-agent-delete-button').focus();
-        };
-        cancel.addEventListener('click', dismiss);
-        confirmation.addEventListener('keydown', event => {
-          if (event.key === 'Escape') {
-            event.preventDefault();
-            event.stopPropagation();
-            dismiss();
-          }
-        });
-        const confirm = document.createElement('button');
-        confirm.type = 'button';
-        confirm.className = 'sa-agent-tool-approval-button sa-agent-delete-accept';
-        confirm.textContent = msg('conversation-delete');
-        confirm.addEventListener('click', () => {
-          deleteConversation(conversation.id);
-          const next = conversationListElement.querySelector('.sa-agent-conversation-item-title');
-          if (next) next.focus();
-        });
-        buttons.appendChild(cancel);
-        buttons.appendChild(confirm);
-        confirmation.appendChild(buttons);
-        item.appendChild(confirmation);
-      }
-      item.dataset.conversationId = conversation.id;
-      deleteButton.classList.add('sa-agent-delete-button');
-      conversationListElement.appendChild(item);
-    };
-    for (const conversation of ordered) {
-      renderConversationItem(conversation);
-    }
-    updateHeaderTitle();
-    autoApproveTools = approvedConversations.has(activeConversationId);
-    if (autoApproveInput) autoApproveInput.checked = autoApproveTools;
-    conversationListElement.scrollTop = scrollTop;
-    const activeItem = conversationListElement.querySelector('.sa-agent-conversation-item-active');
-    if (activeItem) {
-      const top = activeItem.offsetTop;
-      const bottom = top + activeItem.offsetHeight;
-      if (top < conversationListElement.scrollTop) {
-        conversationListElement.scrollTop = top;
-      } else if (bottom > conversationListElement.scrollTop + conversationListElement.clientHeight) {
-        conversationListElement.scrollTop = bottom - conversationListElement.clientHeight;
-      }
-    }
-  };
-
-  /**
-   * Remove the in-flight streaming bubble.
-   */
-  const clearStreaming = () => {
-    if (streamingRenderFrame) {
-      cancelAnimationFrame(streamingRenderFrame);
-      streamingRenderFrame = 0;
-    }
-    if (streamingRow && streamingRow.parentNode) streamingRow.parentNode.removeChild(streamingRow);
-    streamingRow = null;
-    streamingBubble = null;
-    streamingText = '';
-    streamingReasoning = '';
-    streamingReasoningElement = null;
-    streamingReasoningBody = null;
-  };
-
-  /**
-   * Render accumulated streaming text as Markdown.
-   */
-  const renderStreamingBubble = () => {
-    streamingRenderFrame = 0;
-    if (!streamingRow) return;
-    const stick = isNearBottom() || autoScrollEnabled;
-    if (streamingReasoning) {
-      if (!streamingReasoningElement) {
-        streamingReasoningElement = buildReasoningElement(streamingReasoning, {}, true);
-        streamingReasoningBody = streamingReasoningElement.querySelector('.sa-agent-reasoning-body');
-        streamingRow.insertBefore(streamingReasoningElement, streamingBubble);
-      }
-      // Follow the newest reasoning tokens, but stop if the user scrolled up
-      // inside the reasoning box to read earlier text.
-      const followReasoning = isElementNearBottom(streamingReasoningBody);
-      streamingReasoningBody.textContent = '';
-      streamingReasoningBody.appendChild((0,_agent_markdown_js__WEBPACK_IMPORTED_MODULE_22__.renderMarkdown)(streamingReasoning));
-      if (followReasoning) {
-        streamingReasoningBody.scrollTop = streamingReasoningBody.scrollHeight;
-      }
-      streamingReasoningElement.querySelector('summary').textContent = msg(streamingText ? 'reasoning-title' : 'reasoning-active');
-    }
-    const content = streamingSanitize ? (0,_agent_dsl_js__WEBPACK_IMPORTED_MODULE_21__.replaceInternalIds)(vm, streamingText) : streamingText;
-    streamingBubble.textContent = '';
-    streamingBubble.appendChild((0,_agent_markdown_js__WEBPACK_IMPORTED_MODULE_22__.renderMarkdown)(content));
-    streamingBubble.hidden = !streamingText;
-    if (stick) scrollToBottom();
-  };
-
-  /**
-   * Append streaming text and update the live assistant bubble.
-   */
-  const updateStreaming = () => {
-    if (!messagesElement || !streamingText && !streamingReasoning) return;
-    const stick = isNearBottom();
-    if (!streamingRow || !streamingRow.isConnected) {
-      streamingRow = document.createElement('div');
-      streamingRow.className = 'sa-agent-message sa-agent-message-assistant sa-agent-streaming';
-      const role = document.createElement('div');
-      role.className = 'sa-agent-message-role';
-      role.textContent = msg('role-agent');
-      streamingBubble = document.createElement('div');
-      streamingBubble.className = 'sa-agent-bubble sa-agent-streaming-bubble';
-      streamingRow.appendChild(role);
-      streamingRow.appendChild(streamingBubble);
-      messagesElement.insertBefore(streamingRow, statusRow.parentNode === messagesElement ? statusRow : null);
-    }
-    if (!streamingRenderFrame) streamingRenderFrame = requestAnimationFrame(renderStreamingBubble);
-    if (stick) {
-      autoScrollEnabled = true;
-      scrollToBottom();
-    }
-  };
-
-  /**
-   * Format a structured tool-result descriptor.
-   * @param {object} summary Descriptor.
-   * @returns {string} Localized text.
-   */
-  const formatTraceSummary = summary => {
-    switch (summary && summary.kind) {
-      case 'project-summary':
-        return msg('trace-project-summary', {
-          sprites: summary.sprites
-        });
-      case 'target-list':
-        return msg('trace-target-list', {
-          count: summary.count
-        });
-      case 'target':
-        return msg('trace-target', {
-          name: summary.name,
-          scripts: summary.scripts,
-          blocks: summary.blocks
-        });
-      case 'script-list':
-        return msg('trace-script-list', {
-          name: summary.name,
-          count: summary.count
-        });
-      case 'script':
-        return msg('trace-script', {
-          name: summary.name,
-          script: summary.script,
-          blocks: summary.blocks
-        });
-      case 'search':
-        return msg('trace-search', {
-          query: summary.query,
-          count: summary.count
-        });
-      case 'extension':
-        return msg('trace-extension', {
-          name: summary.name,
-          blocks: summary.blocks,
-          source: msg(summary.hasSource ? 'trace-extension-source-yes' : 'trace-extension-source-no')
-        });
-      case 'runtime':
-        return msg('trace-runtime', {
-          state: msg(summary.running ? 'trace-running' : 'trace-stopped'),
-          threads: summary.threads
-        });
-      case 'web-search':
-        return msg('trace-web-search', {
-          query: String(summary.query || '').slice(0, 120),
-          count: summary.count
-        });
-      case 'page':
-        return msg('trace-page', {
-          url: String(summary.url || '').slice(0, 80),
-          chars: summary.chars
-        });
-      case 'apply-scripts':
-        return msg('trace-apply-scripts', {
-          name: summary.name,
-          scripts: summary.scripts
-        });
-      case 'delete-scripts':
-        return msg('trace-delete-scripts', {
-          name: summary.name,
-          count: summary.count
-        });
-      case 'create-variable':
-        return msg(summary.created ? 'trace-create-variable' : 'trace-create-variable-exists', {
-          name: summary.name
-        });
-      case 'rename-target':
-        return msg('trace-rename-target', {
-          before: summary.before,
-          after: summary.after
-        });
-      case 'block-catalog':
-        return msg('trace-block-catalog', {
-          count: summary.count
-        });
-      case 'denied':
-        return msg('trace-denied-summary');
-      case 'error':
-        return msg('trace-error', {
-          message: String(summary.message || '').slice(0, 200)
-        });
-      default:
-        return '';
-    }
-  };
-
-  /**
-   * Resolve a target argument for display without exposing raw IDs.
-   * @param {string} value Target name or ID.
-   * @returns {string} Display name.
-   */
-  const describeTraceTarget = value => {
-    if (!value || typeof value !== 'string') return '';
-    const runtime = vm && vm.runtime;
-    if (runtime && typeof runtime.getTargetById === 'function') {
-      const found = runtime.getTargetById(value);
-      if (found) return typeof found.getName === 'function' ? found.getName() : found.name || value;
-    }
-    if (runtime && Array.isArray(runtime.targets)) {
-      const lower = value.toLowerCase();
-      const found = runtime.targets.find(target => typeof target.getName === 'function' && target.getName().toLowerCase() === lower);
-      if (found) return found.getName();
-    }
-    return /^[A-Za-z0-9]{12,}$/.test(value) ? '?' : value;
-  };
-
-  /**
-   * Resolve a script root argument for display without exposing raw IDs.
-   * @param {string} value Script root or block ID.
-   * @returns {string} Human-readable script label.
-   */
-  const describeTraceScript = value => {
-    if (!value || typeof value !== 'string') return '';
-    const runtime = vm && vm.runtime;
-    const targets = runtime && Array.isArray(runtime.targets) ? runtime.targets : [];
-    for (const target of targets) {
-      const blocks = target && target.blocks && target.blocks._blocks ? target.blocks._blocks : null;
-      const block = blocks ? blocks[value] : null;
-      if (block) {
-        let rootId = value;
-        if (target.blocks && typeof target.blocks.getTopLevelScript === 'function') {
-          const topLevel = target.blocks.getTopLevelScript(value);
-          if (topLevel) rootId = topLevel;
-        }
-        const rootBlock = blocks && blocks[rootId] || block;
-        try {
-          return (0,_agent_dsl_js__WEBPACK_IMPORTED_MODULE_21__.getBlockLabel)(vm, rootBlock.opcode, rootBlock.mutation);
-        } catch (error) {
-          return '';
-        }
-      }
-    }
-    return '';
-  };
-
-  /**
-   * Format the status label for a tool row.
-   * @param {string} status Trace status.
-   * @returns {string} Localized status.
-   */
-  const formatTraceStatus = status => {
-    switch (status) {
-      case 'awaiting':
-        return msg('trace-status-awaiting');
-      case 'pending':
-        return msg('trace-status-pending');
-      case 'error':
-        return msg('trace-status-error');
-      case 'denied':
-        return msg('trace-status-denied');
-      default:
-        return msg('trace-status-ok');
-    }
-  };
-
-  /**
-   * Format tool arguments without exposing internal IDs.
-   * @param {object} entry Trace entry.
-   * @returns {string} Human-readable arguments.
-   */
-  const formatTraceArgs = entry => {
-    const args = entry && entry.args ? entry.args : {};
-    const parts = [];
-    if (args.target) {
-      parts.push(msg('trace-args-target', {
-        name: describeTraceTarget(String(args.target))
-      }));
-    }
-    if (args.query) {
-      parts.push(msg('trace-args-query', {
-        query: String(args.query).slice(0, 120)
-      }));
-    }
-    if (args.extensionId) {
-      parts.push(msg('trace-args-extension', {
-        extension: String(args.extensionId).slice(0, 80)
-      }));
-    }
-    if (args.blockId) {
-      const script = describeTraceScript(String(args.blockId));
-      if (script) parts.push(msg('trace-args-script', {
-        script
-      }));
-    }
-    if (args.url) {
-      parts.push(msg('trace-args-url', {
-        url: String(args.url).slice(0, 160)
-      }));
-    }
-    if (args.limit) {
-      parts.push(msg('trace-args-limit', {
-        limit: args.limit
-      }));
-    }
-    if (args.maxBlocks) {
-      parts.push(msg('trace-args-max-blocks', {
-        count: args.maxBlocks
-      }));
-    }
-    return parts.length > 0 ? parts.join(' · ') : msg('trace-args-none');
-  };
-
-  /**
-   * Find a live trace entry for an event.
-   * @param {object} event Agent event.
-   * @returns {object|null} Trace entry.
-   */
-  const findTraceEntry = event => {
-    if (Number.isInteger(event.traceIndex) && liveTrace[event.traceIndex]) {
-      return liveTrace[event.traceIndex];
-    }
-    if (!event.id) return null;
-    return liveTrace.find(item => item.id === event.id) || null;
-  };
-
-  /**
-   * Resolve a pending tool approval request.
-   * @param {string} id Tool call id.
-   * @param {boolean} allowed Whether the call is allowed.
-   */
-  const resolveToolApproval = (id, allowed) => {
-    const pending = approvalResolvers.get(id);
-    if (!pending) return;
-    approvalResolvers.delete(id);
-    if (pending.signal && pending.onAbort) {
-      pending.signal.removeEventListener('abort', pending.onAbort);
-    }
-    const entry = (Number.isInteger(pending.traceIndex) ? liveTrace[pending.traceIndex] : null) || liveTrace.find(item => item.id === id);
-    if (entry) {
-      entry.status = allowed ? 'pending' : 'denied';
-      if (!allowed) {
-        entry.ok = false;
-        entry.summary = {
-          kind: 'denied'
-        };
-        entry.preview = '';
-      }
-    }
-    renderLiveTrace();
-    pending.resolve(allowed);
-  };
-
-  /**
-   * Ask the user to approve a tool call.
-   * @param {object} options Approval options.
-   * @param {string} options.id Tool call id.
-   * @param {number} [options.traceIndex] Trace index.
-   * @param {AbortSignal} options.signal Abort signal.
-   * @returns {Promise<boolean>} Whether the call is allowed.
-   */
-  const requestToolApproval = _ref2 => {
-    let id = _ref2.id,
-      traceIndex = _ref2.traceIndex,
-      signal = _ref2.signal,
-      diff = _ref2.diff;
-    return new Promise(resolve => {
-      if (!id || signal && signal.aborted) {
-        resolve(false);
-        return;
-      }
-      if (autoApproveTools) {
-        resolve(true);
-        return;
-      }
-      const onAbort = () => {
-        if (!approvalResolvers.has(id)) return;
-        approvalResolvers.delete(id);
-        resolve(false);
-      };
-      if (signal) signal.addEventListener('abort', onAbort, {
-        once: true
-      });
-      approvalResolvers.set(id, {
-        resolve,
-        signal,
-        onAbort,
-        traceIndex,
-        diff
-      });
-      renderLiveTrace();
-    });
-  };
-
-  /** Keep disclosure state while live content is rebuilt. */
-  const rememberDisclosure = function rememberDisclosure(element, key) {
-    let defaultOpen = arguments.length > 2 && arguments[2] !== undefined ? arguments[2] : false;
-    const previous = disclosureElements.get(key);
-    element.open = previous ? previous.open : defaultOpen;
-    disclosureElements.set(key, element);
-  };
-
-  /** Render only reasoning text actually returned by the API. */
-  const buildReasoningElement = function buildReasoningElement(text, key) {
-    let active = arguments.length > 2 && arguments[2] !== undefined ? arguments[2] : false;
-    const details = document.createElement('details');
-    details.className = 'sa-agent-reasoning';
-    rememberDisclosure(details, key, active);
-    const summary = document.createElement('summary');
-    summary.textContent = msg(active ? 'reasoning-active' : 'reasoning-title');
-    const body = document.createElement('div');
-    body.className = 'sa-agent-reasoning-body';
-    body.appendChild((0,_agent_markdown_js__WEBPACK_IMPORTED_MODULE_22__.renderMarkdown)(text));
-    details.appendChild(summary);
-    details.appendChild(body);
-    return details;
-  };
-
-  /** Render assistant text and tool groups in their original order. */
-  const appendAssistantParts = function appendAssistantParts(row, parts) {
-    let interactive = arguments.length > 2 && arguments[2] !== undefined ? arguments[2] : false;
-    for (const part of parts) {
-      if (!part) continue;
-      if (part.type === 'tools' && Array.isArray(part.trace) && part.trace.length) {
-        appendTraceElements(row, part.trace, interactive);
-      } else if (part.type === 'response') {
-        if (part.reasoning) row.appendChild(buildReasoningElement(part.reasoning, part));
-        if (part.content) {
-          const bubble = document.createElement('div');
-          bubble.className = 'sa-agent-bubble';
-          renderFormattedContent(bubble, part.content);
-          row.appendChild(bubble);
-        }
-      }
-    }
-  };
-
-  /** Group consecutive tool calls without displacing preceding assistant text. */
-  const addLiveTool = entry => {
-    liveTrace.push(entry);
-    let part = liveParts[liveParts.length - 1];
-    if (!part || part.type !== 'tools') {
-      part = {
-        type: 'tools',
-        trace: []
-      };
-      liveParts.push(part);
-    }
-    part.trace.push(entry);
-  };
-
-  /** This permission belongs to the current conversation in this browser session. */
-  const setAutoApproveTools = allowed => {
-    autoApproveTools = allowed;
-    if (allowed) approvedConversations.add(activeConversationId);else approvedConversations.delete(activeConversationId);
-    if (autoApproveInput) autoApproveInput.checked = allowed;
-    if (allowed) Array.from(approvalResolvers.keys()).forEach(id => resolveToolApproval(id, true));
-  };
-
+const createDiffCardRenderer = _ref => {
+  let msg = _ref.msg,
+    vm = _ref.vm,
+    ensureBlockly = _ref.ensureBlockly,
+    getDiffViewMode = _ref.getDiffViewMode,
+    setDiffViewMode = _ref.setDiffViewMode,
+    icons = _ref.icons,
+    renderBlockPreview = _ref.renderBlockPreview;
   /**
    * Build the Scrathon/Blocks segmented control.
    * @returns {{element: HTMLElement, update: Function, onSelect: (Function|null)}} Toggle control.
@@ -11706,50 +12043,45 @@ const createIcon = (iconSource, className) => {
     group.className = 'sa-agent-diff-view-toggle';
     group.setAttribute('role', 'group');
     const buttons = new Map();
-    const options = [[DIFF_VIEW_TEXT, msg('diff-view-text'), _lib_tw_recolor_build_icon_diff_text_svg__WEBPACK_IMPORTED_MODULE_15__["default"]], [DIFF_VIEW_BLOCKS, msg('diff-view-blocks'), _lib_tw_recolor_build_icon_diff_blocks_svg__WEBPACK_IMPORTED_MODULE_16__["default"]]];
+    const options = [[DIFF_VIEW_TEXT, msg('diff-view-text'), icons.text], [DIFF_VIEW_BLOCKS, msg('diff-view-blocks'), icons.blocks]];
     const control = {
       element: group,
       onSelect: null,
       update: mode => {
-        for (const _ref3 of buttons) {
-          var _ref4 = _slicedToArray(_ref3, 2);
-          const key = _ref4[0];
-          const button = _ref4[1];
+        for (const _ref2 of buttons) {
+          var _ref3 = _slicedToArray(_ref2, 2);
+          const key = _ref3[0];
+          const button = _ref3[1];
           const active = key === mode;
           button.classList.toggle('is-active', active);
           button.setAttribute('aria-pressed', active ? 'true' : 'false');
         }
       }
     };
-    for (const _ref5 of options) {
-      var _ref6 = _slicedToArray(_ref5, 3);
-      const mode = _ref6[0];
-      const label = _ref6[1];
-      const iconSource = _ref6[2];
+    for (const _ref4 of options) {
+      var _ref5 = _slicedToArray(_ref4, 3);
+      const mode = _ref5[0];
+      const label = _ref5[1];
+      const iconSource = _ref5[2];
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'sa-agent-diff-view-button';
       button.title = label;
       button.setAttribute('aria-label', label);
-      button.appendChild(createIcon(iconSource, 'sa-agent-diff-view-icon'));
+      const image = document.createElement('img');
+      image.className = 'sa-agent-icon sa-agent-diff-view-icon';
+      image.src = typeof iconSource === 'function' ? iconSource() : iconSource;
+      image.draggable = false;
+      image.alt = '';
+      button.appendChild(image);
       button.addEventListener('click', () => {
         if (typeof control.onSelect === 'function') control.onSelect(mode);
       });
       buttons.set(mode, button);
       group.appendChild(button);
     }
-    control.update(diffViewMode);
+    control.update(getDiffViewMode());
     return control;
-  };
-
-  /**
-   * Remember the preferred diff view for newly rendered cards.
-   * @param {string} mode 'text' or 'blocks'.
-   */
-  const rememberDiffViewMode = mode => {
-    if (mode !== DIFF_VIEW_TEXT && mode !== DIFF_VIEW_BLOCKS) return;
-    diffViewMode = mode;
-    saveDiffViewMode(mode);
   };
 
   /**
@@ -11784,7 +12116,7 @@ const createIcon = (iconSource, className) => {
       label.textContent = pair.label || '';
       section.appendChild(label);
       try {
-        const svg = await (0,_agent_block_preview_js__WEBPACK_IMPORTED_MODULE_28__.renderBlockPreview)({
+        const svg = await renderBlockPreview({
           blockly,
           vm,
           targetName: pair.target,
@@ -11827,11 +12159,11 @@ const createIcon = (iconSource, className) => {
    * @param {Array<object>} options.pairs Script pairs.
    * @param {object} options.toggle Toggle control.
    */
-  const attachDiffView = _ref7 => {
-    let textView = _ref7.textView,
-      blocksView = _ref7.blocksView,
-      pairs = _ref7.pairs,
-      toggle = _ref7.toggle;
+  const attachDiffView = _ref6 => {
+    let textView = _ref6.textView,
+      blocksView = _ref6.blocksView,
+      pairs = _ref6.pairs,
+      toggle = _ref6.toggle;
     let rendered = false;
     let rendering = false;
     const renderBlocks = async () => {
@@ -11854,10 +12186,10 @@ const createIcon = (iconSource, className) => {
       if (showBlocks) renderBlocks().catch(() => {});
     };
     toggle.onSelect = mode => {
-      rememberDiffViewMode(mode);
+      setDiffViewMode(mode);
       apply(mode);
     };
-    apply(diffViewMode);
+    apply(getDiffViewMode());
   };
 
   /**
@@ -11998,6 +12330,269 @@ const createIcon = (iconSource, className) => {
     });
     return card;
   };
+  return {
+    buildDiffCard,
+    buildDiffViewToggle,
+    attachDiffView
+  };
+};
+
+/***/ },
+
+/***/ "./src/addons/addons/astras-copilot/ui/tool-trace.js"
+/*!***********************************************************!*\
+  !*** ./src/addons/addons/astras-copilot/ui/tool-trace.js ***!
+  \***********************************************************/
+(__unused_webpack_module, __webpack_exports__, __webpack_require__) {
+
+"use strict";
+__webpack_require__.r(__webpack_exports__);
+/* harmony export */ __webpack_require__.d(__webpack_exports__, {
+/* harmony export */   createTraceRenderer: () => (/* binding */ createTraceRenderer)
+/* harmony export */ });
+/* harmony import */ var _agent_scrathon_diff_js__WEBPACK_IMPORTED_MODULE_0__ = __webpack_require__(/*! ../agent/scrathon/diff.js */ "./src/addons/addons/astras-copilot/agent/scrathon/diff.js");
+/**
+ * Tool activity rendering: the collapsible tool stack, the approval controls and
+ * the standalone EDIT card used for code writes.
+ */
+
+
+
+/**
+ * Create the tool-trace renderer.
+ * @param {object} options Options.
+ * @param {Function} options.msg Localization function.
+ * @param {object} options.vm Scratch VM.
+ * @param {Function} options.getBlockLabel Block label resolver.
+ * @param {Function} options.getToolLabel Localized tool name resolver.
+ * @param {Set<string>} options.writeToolSet Tools that modify the project.
+ * @param {Function} options.buildDiffCard Diff card builder.
+ * @param {Function} options.buildDiffViewToggle Diff view toggle builder.
+ * @param {Function} options.attachDiffView Text/blocks switcher.
+ * @param {Function} options.resolveToolApproval Approval resolver.
+ * @param {Function} options.setAutoApproveTools Auto-approve setter.
+ * @param {Function} options.rememberDisclosure Disclosure state keeper.
+ * @returns {object} Renderer.
+ */
+const createTraceRenderer = _ref => {
+  let msg = _ref.msg,
+    vm = _ref.vm,
+    getBlockLabel = _ref.getBlockLabel,
+    getToolLabel = _ref.getToolLabel,
+    writeToolSet = _ref.writeToolSet,
+    buildDiffCard = _ref.buildDiffCard,
+    buildDiffViewToggle = _ref.buildDiffViewToggle,
+    attachDiffView = _ref.attachDiffView,
+    resolveToolApproval = _ref.resolveToolApproval,
+    setAutoApproveTools = _ref.setAutoApproveTools,
+    rememberDisclosure = _ref.rememberDisclosure;
+  /**
+   * Format a structured tool-result descriptor.
+   * @param {object} summary Descriptor.
+   * @returns {string} Localized text.
+   */
+  const formatTraceSummary = summary => {
+    switch (summary && summary.kind) {
+      case 'project-summary':
+        return msg('trace-project-summary', {
+          sprites: summary.sprites
+        });
+      case 'target-list':
+        return msg('trace-target-list', {
+          count: summary.count
+        });
+      case 'target':
+        return msg('trace-target', {
+          name: summary.name,
+          scripts: summary.scripts,
+          blocks: summary.blocks
+        });
+      case 'script-list':
+        return msg('trace-script-list', {
+          name: summary.name,
+          count: summary.count
+        });
+      case 'script':
+        return msg('trace-script', {
+          name: summary.name,
+          script: summary.script,
+          blocks: summary.blocks
+        });
+      case 'search':
+        return msg('trace-search', {
+          query: summary.query,
+          count: summary.count
+        });
+      case 'extension':
+        return msg('trace-extension', {
+          name: summary.name,
+          blocks: summary.blocks,
+          source: msg(summary.hasSource ? 'trace-extension-source-yes' : 'trace-extension-source-no')
+        });
+      case 'runtime':
+        return msg('trace-runtime', {
+          state: msg(summary.running ? 'trace-running' : 'trace-stopped'),
+          threads: summary.threads
+        });
+      case 'project-scrathon':
+        return msg('trace-project-scrathon', {
+          targets: summary.targets,
+          scripts: summary.scripts
+        });
+      case 'apply-scrathon-edits':
+        return msg('trace-apply-scrathon-edits', {
+          name: summary.name,
+          count: summary.replaced
+        });
+      case 'apply-scripts':
+        return msg('trace-apply-scripts', {
+          name: summary.name,
+          scripts: summary.scripts
+        });
+      case 'delete-scripts':
+        return msg('trace-delete-scripts', {
+          name: summary.name,
+          count: summary.count
+        });
+      case 'create-variable':
+        return msg(summary.created ? 'trace-create-variable' : 'trace-create-variable-exists', {
+          name: summary.name
+        });
+      case 'rename-target':
+        return msg('trace-rename-target', {
+          before: summary.before,
+          after: summary.after
+        });
+      case 'block-catalog':
+        return msg('trace-block-catalog', {
+          count: summary.count
+        });
+      case 'denied':
+        return msg('trace-denied-summary');
+      case 'error':
+        return msg('trace-error', {
+          message: String(summary.message || '').slice(0, 200)
+        });
+      default:
+        return '';
+    }
+  };
+
+  /**
+   * Resolve a target argument for display without exposing raw IDs.
+   * @param {string} value Target name or ID.
+   * @returns {string} Display name.
+   */
+  const describeTraceTarget = value => {
+    if (!value || typeof value !== 'string') return '';
+    const runtime = vm && vm.runtime;
+    if (runtime && typeof runtime.getTargetById === 'function') {
+      const found = runtime.getTargetById(value);
+      if (found) return typeof found.getName === 'function' ? found.getName() : found.name || value;
+    }
+    if (runtime && Array.isArray(runtime.targets)) {
+      const lower = value.toLowerCase();
+      const found = runtime.targets.find(target => typeof target.getName === 'function' && target.getName().toLowerCase() === lower);
+      if (found) return found.getName();
+    }
+    return /^[A-Za-z0-9]{12,}$/.test(value) ? '?' : value;
+  };
+
+  /**
+   * Resolve a script root argument for display without exposing raw IDs.
+   * @param {string} value Script root or block ID.
+   * @returns {string} Human-readable script label.
+   */
+  const describeTraceScript = value => {
+    if (!value || typeof value !== 'string') return '';
+    const runtime = vm && vm.runtime;
+    const targets = runtime && Array.isArray(runtime.targets) ? runtime.targets : [];
+    for (const target of targets) {
+      const blocks = target && target.blocks && target.blocks._blocks ? target.blocks._blocks : null;
+      const block = blocks ? blocks[value] : null;
+      if (block) {
+        let rootId = value;
+        if (target.blocks && typeof target.blocks.getTopLevelScript === 'function') {
+          const topLevel = target.blocks.getTopLevelScript(value);
+          if (topLevel) rootId = topLevel;
+        }
+        const rootBlock = blocks && blocks[rootId] || block;
+        try {
+          return getBlockLabel(vm, rootBlock.opcode, rootBlock.mutation);
+        } catch (error) {
+          return '';
+        }
+      }
+    }
+    return '';
+  };
+
+  /**
+   * Format the status label for a tool row.
+   * @param {string} status Trace status.
+   * @returns {string} Localized status.
+   */
+  const formatTraceStatus = status => {
+    switch (status) {
+      case 'awaiting':
+        return msg('trace-status-awaiting');
+      case 'pending':
+        return msg('trace-status-pending');
+      case 'error':
+        return msg('trace-status-error');
+      case 'denied':
+        return msg('trace-status-denied');
+      default:
+        return msg('trace-status-ok');
+    }
+  };
+
+  /**
+   * Format tool arguments without exposing internal IDs.
+   * @param {object} entry Trace entry.
+   * @returns {string} Human-readable arguments.
+   */
+  const formatTraceArgs = entry => {
+    const args = entry && entry.args ? entry.args : {};
+    const parts = [];
+    if (args.target) {
+      parts.push(msg('trace-args-target', {
+        name: describeTraceTarget(String(args.target))
+      }));
+    }
+    if (args.query) {
+      parts.push(msg('trace-args-query', {
+        query: String(args.query).slice(0, 120)
+      }));
+    }
+    if (args.extensionId) {
+      parts.push(msg('trace-args-extension', {
+        extension: String(args.extensionId).slice(0, 80)
+      }));
+    }
+    if (args.blockId) {
+      const script = describeTraceScript(String(args.blockId));
+      if (script) parts.push(msg('trace-args-script', {
+        script
+      }));
+    }
+    if (args.limit) {
+      parts.push(msg('trace-args-limit', {
+        limit: args.limit
+      }));
+    }
+    if (args.maxBlocks) {
+      parts.push(msg('trace-args-max-blocks', {
+        count: args.maxBlocks
+      }));
+    }
+    if (Array.isArray(args.edits)) {
+      parts.push(msg('trace-args-edits', {
+        count: args.edits.length
+      }));
+    }
+    return parts.length > 0 ? parts.join(' · ') : msg('trace-args-none');
+  };
 
   /**
    * Build a single tool-call row.
@@ -12077,7 +12672,7 @@ const createIcon = (iconSource, className) => {
     if (interactive && status === 'awaiting' && entry.id) {
       const approval = document.createElement('div');
       approval.className = 'sa-agent-tool-approval';
-      const isWrite = WRITE_TOOL_SET.has(entry.name);
+      const isWrite = writeToolSet.has(entry.name);
       if (isWrite) row.classList.add('sa-agent-tool-write');
       if (entry.diff && entry.diff.hasChanges) {
         approval.appendChild(buildDiffCard(entry.diff));
@@ -12159,11 +12754,11 @@ const createIcon = (iconSource, className) => {
   };
 
   /**
-   * Determine whether a tool call represents a code modification (e.g. apply_scripts, delete_scripts).
+   * Determine whether a tool call represents a code modification.
    * @param {object} entry Tool trace entry.
-   * @returns {boolean} True if code write tool.
+   * @returns {boolean} True for code write tools.
    */
-  const isCodeWriteTool = entry => Boolean(entry && (entry.name === 'apply_scripts' || entry.name === 'delete_scripts'));
+  const isCodeWriteTool = entry => Boolean(entry && (entry.name === 'apply_scripts' || entry.name === 'apply_scrathon_edits' || entry.name === 'delete_scripts'));
 
   /**
    * Build a standalone in-chat code edit element with side-by-side split diff.
@@ -12262,7 +12857,7 @@ const createIcon = (iconSource, className) => {
             hunkHeader.textContent = hunk.header;
             table.appendChild(hunkHeader);
           }
-          const splitRows = (0,_agent_scrathon_diff_js__WEBPACK_IMPORTED_MODULE_27__.buildSideBySideRows)(hunk.lines || []);
+          const splitRows = (0,_agent_scrathon_diff_js__WEBPACK_IMPORTED_MODULE_0__.buildSideBySideRows)(hunk.lines || []);
           for (const rowData of splitRows) {
             const row = document.createElement('div');
             row.className = 'sa-agent-split-row';
@@ -12464,6 +13059,1380 @@ const createIcon = (iconSource, className) => {
       container.appendChild(buildTraceElement(currentNormalGroup, interactive));
     }
   };
+  return {
+    appendTraceElements,
+    buildTraceElement,
+    buildToolRow,
+    isCodeWriteTool
+  };
+};
+
+/***/ },
+
+/***/ "./src/addons/addons/astras-copilot/userscript.js"
+/*!********************************************************!*\
+  !*** ./src/addons/addons/astras-copilot/userscript.js ***!
+  \********************************************************/
+(__unused_webpack_module, __webpack_exports__, __webpack_require__) {
+
+"use strict";
+__webpack_require__.r(__webpack_exports__);
+/* harmony export */ __webpack_require__.d(__webpack_exports__, {
+/* harmony export */   "default": () => (__WEBPACK_DEFAULT_EXPORT__)
+/* harmony export */ });
+/* harmony import */ var _lib_tw_recolor_build_icon_svg__WEBPACK_IMPORTED_MODULE_0__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon.svg");
+/* harmony import */ var _lib_tw_recolor_build_icon_sidebar_svg__WEBPACK_IMPORTED_MODULE_1__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-sidebar.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-sidebar.svg");
+/* harmony import */ var _lib_tw_recolor_build_icon_bottom_svg__WEBPACK_IMPORTED_MODULE_2__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-bottom.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-bottom.svg");
+/* harmony import */ var _lib_tw_recolor_build_icon_setting_svg__WEBPACK_IMPORTED_MODULE_3__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-setting.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-setting.svg");
+/* harmony import */ var _lib_tw_recolor_build_icon_list_svg__WEBPACK_IMPORTED_MODULE_4__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-list.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-list.svg");
+/* harmony import */ var _lib_tw_recolor_build_icon_back_svg__WEBPACK_IMPORTED_MODULE_5__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-back.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-back.svg");
+/* harmony import */ var _lib_tw_recolor_build_icon_plus_svg__WEBPACK_IMPORTED_MODULE_6__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-plus.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-plus.svg");
+/* harmony import */ var _lib_tw_recolor_build_icon_rename_svg__WEBPACK_IMPORTED_MODULE_7__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-rename.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-rename.svg");
+/* harmony import */ var _lib_tw_recolor_build_icon_trash_svg__WEBPACK_IMPORTED_MODULE_8__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-trash.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-trash.svg");
+/* harmony import */ var _lib_tw_recolor_build_icon_more_svg__WEBPACK_IMPORTED_MODULE_9__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-more.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-more.svg");
+/* harmony import */ var _lib_tw_recolor_build_icon_build_svg__WEBPACK_IMPORTED_MODULE_10__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-build.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-build.svg");
+/* harmony import */ var _lib_tw_recolor_build_icon_plan_svg__WEBPACK_IMPORTED_MODULE_11__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-plan.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-plan.svg");
+/* harmony import */ var _lib_tw_recolor_build_icon_undo_svg__WEBPACK_IMPORTED_MODULE_12__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-undo.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-undo.svg");
+/* harmony import */ var _lib_tw_recolor_build_icon_retry_svg__WEBPACK_IMPORTED_MODULE_13__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-retry.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-retry.svg");
+/* harmony import */ var _lib_tw_recolor_build_icon_branch_svg__WEBPACK_IMPORTED_MODULE_14__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-branch.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-branch.svg");
+/* harmony import */ var _lib_tw_recolor_build_icon_diff_text_svg__WEBPACK_IMPORTED_MODULE_15__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-diff-text.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-diff-text.svg");
+/* harmony import */ var _lib_tw_recolor_build_icon_diff_blocks_svg__WEBPACK_IMPORTED_MODULE_16__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-diff-blocks.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-diff-blocks.svg");
+/* harmony import */ var _lib_tw_recolor_build_icon_exchange_svg__WEBPACK_IMPORTED_MODULE_17__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-exchange.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-exchange.svg");
+/* harmony import */ var _ui_side_bar_side_bar_js__WEBPACK_IMPORTED_MODULE_18__ = __webpack_require__(/*! ../../ui/side-bar/side-bar.js */ "./src/addons/ui/side-bar/side-bar.js");
+/* harmony import */ var _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_19__ = __webpack_require__(/*! ../../ui/bottom-panel/bottom-panel.js */ "./src/addons/ui/bottom-panel/bottom-panel.js");
+/* harmony import */ var _agent_client_js__WEBPACK_IMPORTED_MODULE_20__ = __webpack_require__(/*! ./agent/client.js */ "./src/addons/addons/astras-copilot/agent/client.js");
+/* harmony import */ var _agent_dsl_js__WEBPACK_IMPORTED_MODULE_21__ = __webpack_require__(/*! ./agent/dsl.js */ "./src/addons/addons/astras-copilot/agent/dsl.js");
+/* harmony import */ var _agent_markdown_js__WEBPACK_IMPORTED_MODULE_22__ = __webpack_require__(/*! ./agent/markdown.js */ "./src/addons/addons/astras-copilot/agent/markdown.js");
+/* harmony import */ var _agent_loop_js__WEBPACK_IMPORTED_MODULE_23__ = __webpack_require__(/*! ./agent/loop.js */ "./src/addons/addons/astras-copilot/agent/loop.js");
+/* harmony import */ var _agent_prompt_js__WEBPACK_IMPORTED_MODULE_24__ = __webpack_require__(/*! ./agent/prompt.js */ "./src/addons/addons/astras-copilot/agent/prompt.js");
+/* harmony import */ var _agent_scrathon_window_js__WEBPACK_IMPORTED_MODULE_25__ = __webpack_require__(/*! ./agent/scrathon/window.js */ "./src/addons/addons/astras-copilot/agent/scrathon/window.js");
+/* harmony import */ var _agent_block_preview_js__WEBPACK_IMPORTED_MODULE_26__ = __webpack_require__(/*! ./agent/block-preview.js */ "./src/addons/addons/astras-copilot/agent/block-preview.js");
+/* harmony import */ var _agent_writer_js__WEBPACK_IMPORTED_MODULE_27__ = __webpack_require__(/*! ./agent/writer.js */ "./src/addons/addons/astras-copilot/agent/writer.js");
+/* harmony import */ var _agent_script_patcher_js__WEBPACK_IMPORTED_MODULE_28__ = __webpack_require__(/*! ./agent/script-patcher.js */ "./src/addons/addons/astras-copilot/agent/script-patcher.js");
+/* harmony import */ var _agent_config_js__WEBPACK_IMPORTED_MODULE_29__ = __webpack_require__(/*! ./agent/config.js */ "./src/addons/addons/astras-copilot/agent/config.js");
+/* harmony import */ var _agent_conversations_js__WEBPACK_IMPORTED_MODULE_30__ = __webpack_require__(/*! ./agent/conversations.js */ "./src/addons/addons/astras-copilot/agent/conversations.js");
+/* harmony import */ var _ui_diff_card_js__WEBPACK_IMPORTED_MODULE_31__ = __webpack_require__(/*! ./ui/diff-card.js */ "./src/addons/addons/astras-copilot/ui/diff-card.js");
+/* harmony import */ var _ui_tool_trace_js__WEBPACK_IMPORTED_MODULE_32__ = __webpack_require__(/*! ./ui/tool-trace.js */ "./src/addons/addons/astras-copilot/ui/tool-trace.js");
+/* harmony import */ var _ui_context_dial_js__WEBPACK_IMPORTED_MODULE_33__ = __webpack_require__(/*! ./ui/context-dial.js */ "./src/addons/addons/astras-copilot/ui/context-dial.js");
+function _slicedToArray(r, e) { return _arrayWithHoles(r) || _iterableToArrayLimit(r, e) || _unsupportedIterableToArray(r, e) || _nonIterableRest(); }
+function _nonIterableRest() { throw new TypeError("Invalid attempt to destructure non-iterable instance.\nIn order to be iterable, non-array objects must have a [Symbol.iterator]() method."); }
+function _unsupportedIterableToArray(r, a) { if (r) { if ("string" == typeof r) return _arrayLikeToArray(r, a); var t = {}.toString.call(r).slice(8, -1); return "Object" === t && r.constructor && (t = r.constructor.name), "Map" === t || "Set" === t ? Array.from(r) : "Arguments" === t || /^(?:Ui|I)nt(?:8|16|32)(?:Clamped)?Array$/.test(t) ? _arrayLikeToArray(r, a) : void 0; } }
+function _arrayLikeToArray(r, a) { (null == a || a > r.length) && (a = r.length); for (var e = 0, n = Array(a); e < a; e++) n[e] = r[e]; return n; }
+function _iterableToArrayLimit(r, l) { var t = null == r ? null : "undefined" != typeof Symbol && r[Symbol.iterator] || r["@@iterator"]; if (null != t) { var e, n, i, u, a = [], f = !0, o = !1; try { if (i = (t = t.call(r)).next, 0 === l) { if (Object(t) !== t) return; f = !1; } else for (; !(f = (e = i.call(t)).done) && (a.push(e.value), a.length !== l); f = !0); } catch (r) { o = !0, n = r; } finally { try { if (!f && null != t.return && (u = t.return(), Object(u) !== u)) return; } finally { if (o) throw n; } } return a; } }
+function _arrayWithHoles(r) { if (Array.isArray(r)) return r; }
+function ownKeys(e, r) { var t = Object.keys(e); if (Object.getOwnPropertySymbols) { var o = Object.getOwnPropertySymbols(e); r && (o = o.filter(function (r) { return Object.getOwnPropertyDescriptor(e, r).enumerable; })), t.push.apply(t, o); } return t; }
+function _objectSpread(e) { for (var r = 1; r < arguments.length; r++) { var t = null != arguments[r] ? arguments[r] : {}; r % 2 ? ownKeys(Object(t), !0).forEach(function (r) { _defineProperty(e, r, t[r]); }) : Object.getOwnPropertyDescriptors ? Object.defineProperties(e, Object.getOwnPropertyDescriptors(t)) : ownKeys(Object(t)).forEach(function (r) { Object.defineProperty(e, r, Object.getOwnPropertyDescriptor(t, r)); }); } return e; }
+function _defineProperty(e, r, t) { return (r = _toPropertyKey(r)) in e ? Object.defineProperty(e, r, { value: t, enumerable: !0, configurable: !0, writable: !0 }) : e[r] = t, e; }
+function _toPropertyKey(t) { var i = _toPrimitive(t, "string"); return "symbol" == typeof i ? i : i + ""; }
+function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = t[Symbol.toPrimitive]; if (void 0 !== e) { var i = e.call(t, r || "default"); if ("object" != typeof i) return i; throw new TypeError("@@toPrimitive must return a primitive value."); } return ("string" === r ? String : Number)(t); }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+const PLUGIN_ID = 'astras-copilot';
+const POSITION_KEY = 'AEAstrasCopilotPosition';
+const WRITE_ENABLED_KEY = 'astras-agent-write-enabled-v1';
+const DIFF_VIEW_KEY = 'astras-agent-diff-view-v1';
+const DIFF_VIEW_TEXT = 'text';
+const DIFF_VIEW_BLOCKS = 'blocks';
+const WIDE_LAYOUT_MIN_WIDTH = 560;
+const POSITION_TYPES = {
+  SIDEBAR: 'sidebar',
+  BOTTOM: 'bottom'
+};
+
+/**
+ * Estimate a text's token count, treating CJK characters as one token each.
+ * @param {string} text Text.
+ * @returns {number} Estimated tokens.
+ */
+const estimateTextTokens = text => {
+  const source = String(text || '');
+  if (!source) return 0;
+  const cjk = (source.match(/[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]/g) || []).length;
+  const rest = source.length - cjk;
+  return cjk + Math.ceil(rest / 4);
+};
+
+/**
+ * Format a token count compactly.
+ * @param {number} count Token count.
+ * @returns {string} Formatted count.
+ */
+const formatTokenCount = count => {
+  const value = Math.max(0, Number(count) || 0);
+  if (value >= 10000) return "".concat(Math.round(value / 1000), "k");
+  if (value >= 1000) return "".concat((value / 1000).toFixed(1), "k");
+  return String(value);
+};
+
+/**
+ * Read the editor layout setting.
+ * @returns {boolean} Whether the VSCode-style layout is enabled.
+ */
+const isVSCodeLayoutEnabled = () => {
+  try {
+    const settings = JSON.parse(localStorage.getItem('AESettings') || '{}');
+    return settings.EnableVSCodeLayout === true;
+  } catch (error) {
+    return false;
+  }
+};
+
+/**
+ * Load the saved docking position.
+ * @returns {string} Saved position.
+ */
+const loadPosition = () => {
+  try {
+    const saved = localStorage.getItem(POSITION_KEY);
+    if (saved === POSITION_TYPES.SIDEBAR && isVSCodeLayoutEnabled()) return POSITION_TYPES.SIDEBAR;
+    if (saved === POSITION_TYPES.BOTTOM) return POSITION_TYPES.BOTTOM;
+  } catch (error) {
+    // Use the default position.
+  }
+  return POSITION_TYPES.BOTTOM;
+};
+
+/**
+ * Save the docking position.
+ * @param {string} position New position.
+ */
+const savePosition = position => {
+  try {
+    localStorage.setItem(POSITION_KEY, position);
+  } catch (error) {
+    // Ignore storage failures.
+  }
+};
+
+/**
+ * Load write mode enabled state.
+ * @returns {boolean} Whether write mode is enabled.
+ */
+const loadWriteEnabled = () => {
+  try {
+    return localStorage.getItem(WRITE_ENABLED_KEY) === 'true';
+  } catch (error) {
+    return false;
+  }
+};
+
+/**
+ * Save write mode enabled state.
+ * @param {boolean} enabled Whether write mode is enabled.
+ */
+const saveWriteEnabled = enabled => {
+  try {
+    localStorage.setItem(WRITE_ENABLED_KEY, enabled ? 'true' : 'false');
+  } catch (error) {
+    // Ignore storage failures.
+  }
+};
+
+/**
+ * Load the preferred diff review view.
+ * @returns {string} 'text' or 'blocks'.
+ */
+const loadDiffViewMode = () => {
+  try {
+    return localStorage.getItem(DIFF_VIEW_KEY) === DIFF_VIEW_TEXT ? DIFF_VIEW_TEXT : DIFF_VIEW_BLOCKS;
+  } catch (error) {
+    return DIFF_VIEW_BLOCKS;
+  }
+};
+
+/**
+ * Persist the preferred diff review view.
+ * @param {string} mode 'text' or 'blocks'.
+ */
+const saveDiffViewMode = mode => {
+  try {
+    localStorage.setItem(DIFF_VIEW_KEY, mode);
+  } catch (error) {
+    // Ignore storage failures.
+  }
+};
+
+/**
+ * Render Markdown safely into a message bubble.
+ * @param {HTMLElement} container Message container.
+ * @param {string} content Message content.
+ */
+const renderFormattedContent = (container, content) => {
+  container.appendChild((0,_agent_markdown_js__WEBPACK_IMPORTED_MODULE_22__.renderMarkdown)(content));
+};
+
+/**
+ * Create an image element from a recolorable icon.
+ * @param {Function} iconSource Icon source factory.
+ * @param {string} className Image class name.
+ * @returns {HTMLImageElement} Icon image.
+ */
+const createIcon = (iconSource, className) => {
+  const image = document.createElement('img');
+  image.className = "sa-agent-icon ".concat(className || '').trim();
+  image.src = typeof iconSource === 'function' ? iconSource() : iconSource;
+  image.draggable = false;
+  image.alt = '';
+  return image;
+};
+
+/**
+ * Initialize the Astra Copilot addon.
+ * @param {object} addon Addon API.
+ * @param {Function} msg Localization function.
+ */
+/* harmony default export */ const __WEBPACK_DEFAULT_EXPORT__ = (async _ref => {
+  let addon = _ref.addon,
+    msg = _ref.msg;
+  const vm = addon.tab.traps.vm;
+  await new Promise(resolve => {
+    if (vm.editingTarget) return resolve();
+    vm.runtime.once('PROJECT_LOADED', resolve);
+  });
+
+  /**
+   * Read the stable project id that scopes conversations and write validation.
+   * @returns {string} Project id.
+   */
+  const resolveProjectId = () => {
+    try {
+      if (vm && vm.runtime && typeof vm.runtime.getProjectId === 'function') {
+        return String(vm.runtime.getProjectId() || _agent_conversations_js__WEBPACK_IMPORTED_MODULE_30__.UNKNOWN_PROJECT_ID);
+      }
+    } catch (error) {
+      // Fall back to the shared bucket below.
+    }
+    return _agent_conversations_js__WEBPACK_IMPORTED_MODULE_30__.UNKNOWN_PROJECT_ID;
+  };
+  let config = (0,_agent_config_js__WEBPACK_IMPORTED_MODULE_29__.loadConfig)();
+  let projectId = resolveProjectId();
+  let store = (0,_agent_conversations_js__WEBPACK_IMPORTED_MODULE_30__.loadStore)(projectId);
+  let conversations = (0,_agent_conversations_js__WEBPACK_IMPORTED_MODULE_30__.getProjectConversations)(store, projectId);
+  let activeConversationId = store.activeByProject[projectId] || conversations[0].id;
+  const initialConversation = conversations.find(conversation => conversation.id === activeConversationId) || conversations[0];
+  activeConversationId = initialConversation.id;
+  let chatMessages = initialConversation.messages;
+  let lastUsage = initialConversation.lastUsage || null;
+  let currentPosition = loadPosition();
+  let busy = false;
+  let requestGeneration = 0;
+  let activeController = null;
+  let focusFrame = 0;
+  let tabBar = null;
+  let tabBarPromise = null;
+  let tabBarWatcherActive = true;
+  let tabBarWatcherRunning = false;
+  let chatContainer = null;
+  let headerElement = null;
+  let chatContentElement = null;
+  let messagesElement = null;
+  let headingTextElement = null;
+  let conversationListElement = null;
+  let allConversationsElement = null;
+  let conversationListButton = null;
+  let conversationListIcon = null;
+  let newConversationButton = null;
+  let conversationLayoutObserver = null;
+  let isWideLayout = false;
+  let conversationPaneOpen = false;
+  let pendingDeleteId = null;
+  let sessionMenu = null;
+  let statusRow = null;
+  let statusElement = null;
+  let inputElement = null;
+  let sendButton = null;
+  let stopButton = null;
+  let positionSwitchElement = null;
+  let rotatePositionButton = null;
+  let rotatePositionIcon = null;
+  let positionPopup = null;
+  let positionPopupTimeout = null;
+  let positionSidebarButton = null;
+  let positionBottomButton = null;
+  let sidebarToggleButton = null;
+  let bottomToggleButton = null;
+  let settingsPanel = null;
+  let scrathonWindow = null;
+  let settingsErrorElement = null;
+  let apiUrlInput = null;
+  let apiUrlHint = null;
+  let apiKeyInput = null;
+  let headersInput = null;
+  let streamInput = null;
+  let autoApproveInput = null;
+  let requestPreviewElement = null;
+  let requestPreviewTimer = 0;
+  let autoApproveTools = false;
+  let modeButton = null;
+  let modelSelectElement = null;
+  let modelsInput = null;
+  let writeEnabled = loadWriteEnabled();
+  let diffViewMode = loadDiffViewMode();
+  const approvedConversations = new Set();
+  let temperatureInput = null;
+  let maxTokensInput = null;
+  let retriesInput = null;
+  let maxStepsInput = null;
+  let contextWindowInput = null;
+  let contextDial = null;
+  let compressButton = null;
+  let compressController = null;
+  let compressRequestId = 0;
+  let compressing = false;
+  let autoScrollEnabled = true;
+  let liveTrace = [];
+  let liveParts = [];
+  let liveTraceElement = null;
+  const disclosureElements = new WeakMap();
+  const approvalResolvers = new Map();
+  let streamingText = '';
+  let streamingReasoning = '';
+  let streamingReasoningElement = null;
+  let streamingReasoningBody = null;
+  let streamingSanitize = true;
+  let streamingRow = null;
+  let streamingBubble = null;
+  let streamingRenderFrame = 0;
+
+  /**
+   * Find a conversation by id.
+   * @param {string} id Conversation id.
+   * @returns {object|undefined} Conversation.
+   */
+  const findConversation = id => conversations.find(conversation => conversation.id === id);
+
+  /**
+   * Persist conversations for the current project.
+   */
+  const persistConversations = () => {
+    (0,_agent_conversations_js__WEBPACK_IMPORTED_MODULE_30__.setProjectConversations)(store, projectId, conversations, activeConversationId);
+    // Trimming may create a new array; keep the local alias pointing at the store.
+    if (store.projects[projectId]) conversations = store.projects[projectId];
+    (0,_agent_conversations_js__WEBPACK_IMPORTED_MODULE_30__.saveStore)(store);
+  };
+
+  /**
+   * Save the active conversation and its conversation metadata.
+   */
+  const saveCurrentHistory = () => {
+    const conversation = findConversation(activeConversationId);
+    if (!conversation) return;
+    if (chatMessages.length > _agent_conversations_js__WEBPACK_IMPORTED_MODULE_30__.MAX_HISTORY_MESSAGES) {
+      chatMessages = chatMessages.slice(-_agent_conversations_js__WEBPACK_IMPORTED_MODULE_30__.MAX_HISTORY_MESSAGES);
+    }
+    conversation.messages = chatMessages;
+    if (!conversation.title) {
+      const firstUser = chatMessages.find(message => message.role === 'user' && typeof message.content === 'string' && message.content.trim());
+      if (firstUser) conversation.title = (0,_agent_conversations_js__WEBPACK_IMPORTED_MODULE_30__.makeConversationTitle)(firstUser.content);
+    }
+    conversation.updatedAt = Date.now();
+    persistConversations();
+    renderConversationList();
+  };
+
+  /**
+   * Show a trailing status bubble in the conversation's scrolling timeline.
+   * @param {string} text Status text.
+   * @param {boolean} [isError] Whether this is an error status.
+   */
+  const setStatus = function setStatus(text) {
+    let isError = arguments.length > 1 && arguments[1] !== undefined ? arguments[1] : false;
+    if (!statusElement || !messagesElement) return;
+    const stick = isNearBottom() || autoScrollEnabled;
+    statusElement.textContent = text || '';
+    statusElement.classList.toggle('sa-agent-status-error', Boolean(isError));
+    statusElement.setAttribute('role', isError ? 'alert' : 'status');
+    if (text) messagesElement.appendChild(statusRow);else statusRow.remove();
+    if (stick) scrollToBottom();
+  };
+
+  /**
+   * Get the list of configured model names.
+   * @returns {Array<string>} Model names.
+   */
+  const getConfiguredModels = () => {
+    const raw = String(config.models || '').trim();
+    const list = raw ? raw.split(/[\n,]+/).map(item => item.trim()).filter(Boolean) : [];
+    if (config.model && !list.includes(config.model)) {
+      list.unshift(config.model);
+    }
+    if (!list.length) {
+      list.push(_agent_config_js__WEBPACK_IMPORTED_MODULE_29__.DEFAULT_MODELS[0]);
+    }
+    return [...new Set(list)];
+  };
+
+  /**
+   * Update the model selector dropdown in the composer toolbar.
+   */
+  const updateModelSelector = () => {
+    if (!modelSelectElement) return;
+    const models = getConfiguredModels();
+    modelSelectElement.innerHTML = '';
+    for (const m of models) {
+      const option = document.createElement('option');
+      option.value = m;
+      option.textContent = m;
+      if (m === config.model) option.selected = true;
+      modelSelectElement.appendChild(option);
+    }
+    modelSelectElement.value = config.model;
+  };
+
+  /**
+   * Update the mode button UI state (Build / Plan).
+   */
+  const updateModeUI = () => {
+    if (modeButton) {
+      modeButton.className = "sa-agent-mode-button ".concat(writeEnabled ? 'sa-agent-mode-build' : 'sa-agent-mode-plan');
+      modeButton.innerHTML = '';
+      const modeIcon = createIcon(writeEnabled ? _lib_tw_recolor_build_icon_build_svg__WEBPACK_IMPORTED_MODULE_10__["default"] : _lib_tw_recolor_build_icon_plan_svg__WEBPACK_IMPORTED_MODULE_11__["default"], 'sa-agent-mode-icon');
+      const modeText = document.createElement('span');
+      modeText.textContent = writeEnabled ? msg('mode-build') : msg('mode-plan');
+      modeButton.appendChild(modeIcon);
+      modeButton.appendChild(modeText);
+      modeButton.title = writeEnabled ? msg('mode-switch-build') : msg('mode-switch-plan');
+      modeButton.setAttribute('aria-label', modeButton.title);
+    }
+  };
+
+  /**
+   * Update the enablement of the composer controls.
+   */
+  const updateComposer = () => {
+    if (!inputElement || !sendButton || !stopButton) return;
+    sendButton.disabled = busy || compressing || inputElement.value.trim().length === 0;
+    stopButton.style.display = busy ? 'inline-flex' : 'none';
+    if (compressButton) compressButton.disabled = busy || compressing;
+    updateModeUI();
+  };
+
+  /**
+   * Estimate the tokens currently sent to the model, split by origin.
+   * @returns {object} Total, per-part token counts and the message count.
+   */
+  const estimateContextUsage = () => {
+    const history = chatMessages.filter(message => message && (message.role === 'user' || message.role === 'assistant') && typeof message.content === 'string' && message.content.trim()).slice(-_agent_loop_js__WEBPACK_IMPORTED_MODULE_23__.MAX_CONTEXT_MESSAGES);
+    // Mirror the real request: the prompt and the tool schemas both depend on the mode.
+    const system = estimateTextTokens((0,_agent_prompt_js__WEBPACK_IMPORTED_MODULE_24__.buildSystemPrompt)({
+      writeEnabled
+    }));
+    const tools = estimateTextTokens(JSON.stringify((0,_agent_loop_js__WEBPACK_IMPORTED_MODULE_23__.getActiveTools)(writeEnabled)));
+    let messages = 0;
+    for (const message of history) {
+      messages += estimateTextTokens(message.content) + 4;
+    }
+    return {
+      tokens: system + tools + messages,
+      system,
+      tools,
+      messages,
+      messageCount: history.length
+    };
+  };
+
+  /**
+   * Update the context usage indicator.
+   */
+  const updateContextUsage = () => {
+    const estimate = estimateContextUsage();
+    const actualTokens = lastUsage && Number.isFinite(Number(lastUsage.prompt_tokens)) ? Number(lastUsage.prompt_tokens) : null;
+    const tokens = actualTokens === null ? estimate.tokens : actualTokens;
+    if (contextDial) {
+      contextDial.update({
+        tokens,
+        contextWindow: config.contextWindow,
+        system: estimate.system,
+        tools: estimate.tools,
+        messages: estimate.messages,
+        messageCount: estimate.messageCount,
+        actual: actualTokens !== null
+      });
+    }
+    if (compressButton) {
+      compressButton.style.display = estimate.messageCount >= 4 ? '' : 'none';
+      compressButton.disabled = busy || compressing;
+    }
+  };
+
+  /**
+   * Cancel an in-flight context compression.
+   */
+  const cancelCompression = () => {
+    if (!compressing) return;
+    compressRequestId++;
+    if (compressController) compressController.abort();
+    compressController = null;
+    compressing = false;
+    updateComposer();
+    updateContextUsage();
+  };
+
+  /**
+   * Compress the conversation into a summary plus the latest messages.
+   * @returns {Promise<void>} Completion promise.
+   */
+  const compressContext = async () => {
+    if (busy || compressing) return;
+    const history = chatMessages.filter(message => message && (message.role === 'user' || message.role === 'assistant') && typeof message.content === 'string' && message.content.trim());
+    if (history.length < 4) return;
+    const conversationId = activeConversationId;
+    const requestId = ++compressRequestId;
+    const controller = new AbortController();
+    compressController = controller;
+    compressing = true;
+    updateComposer();
+    setStatus(msg('status-compressing'));
+    try {
+      const response = await (0,_agent_client_js__WEBPACK_IMPORTED_MODULE_20__.callChatCompletion)({
+        config: _objectSpread(_objectSpread({}, config), {}, {
+          stream: false
+        }),
+        messages: [{
+          role: 'system',
+          content: 'Summarize this Scratch coding conversation for future context. Preserve the user goals, confirmed project facts, decisions, unresolved questions, and any code or block sequences that matter. Be concise and keep the same language as the conversation. Return only the summary.'
+        }, ...history.map(message => ({
+          role: message.role,
+          content: message.content
+        }))],
+        signal: controller.signal,
+        onRetry: info => setStatus(msg('status-retrying', {
+          attempt: Number(info.attempt) || 1,
+          max: Number(info.max) || 1
+        }))
+      });
+      if (requestId !== compressRequestId || conversationId !== activeConversationId) return;
+      const summary = String(response.content || '').trim();
+      if (!summary) throw new Error('The model returned an empty summary.');
+      const conversation = findConversation(conversationId);
+      // eslint-disable-next-line require-atomic-updates
+      chatMessages = [{
+        role: 'assistant',
+        content: "".concat(msg('context-summary-prefix'), "\n\n").concat(summary.slice(0, 6000)),
+        compressed: true
+      }, ...history.slice(-4)];
+      lastUsage = null;
+      if (conversation) {
+        conversation.messages = chatMessages;
+        conversation.lastUsage = null;
+        conversation.updatedAt = Date.now();
+      }
+      saveCurrentHistory();
+      renderMessages();
+      updateContextUsage();
+      setStatus(msg('status-compressed'));
+    } catch (error) {
+      if (requestId !== compressRequestId) return;
+      if (error && error.name === 'AbortError') return;
+      setStatus("".concat(msg('error-prefix'), " ").concat(error && error.message ? error.message : String(error)), true);
+    } finally {
+      if (requestId === compressRequestId) {
+        // eslint-disable-next-line require-atomic-updates
+        compressing = false;
+        compressController = null;
+        updateComposer();
+        updateContextUsage();
+      }
+    }
+  };
+
+  /**
+   * Grow the composer input up to its maximum height, then scroll.
+   */
+  const resizeInput = () => {
+    if (!inputElement) return;
+    if (!inputElement.value) {
+      inputElement.style.height = '20px';
+      inputElement.style.overflowY = 'hidden';
+      return;
+    }
+    inputElement.style.height = 'auto';
+    const styles = window.getComputedStyle(inputElement);
+    const maxHeight = parseFloat(styles.maxHeight);
+    const borderHeight = Math.max(0, inputElement.offsetHeight - inputElement.clientHeight);
+    const contentHeight = inputElement.scrollHeight + borderHeight;
+    const nextHeight = Number.isFinite(maxHeight) ? Math.min(contentHeight, maxHeight) : contentHeight;
+    inputElement.style.height = "".concat(Math.max(20, nextHeight), "px");
+    inputElement.style.overflowY = contentHeight > nextHeight ? 'auto' : 'hidden';
+    scrollToBottom();
+  };
+  const TOOL_LABELS = {
+    get_project_summary: msg('tool-get-project-summary'),
+    list_targets: msg('tool-list-targets'),
+    get_target: msg('tool-get-target'),
+    list_scripts: msg('tool-list-scripts'),
+    get_script: msg('tool-get-script'),
+    search_blocks: msg('tool-search-blocks'),
+    get_extension_source: msg('tool-get-extension-source'),
+    get_runtime_state: msg('tool-get-runtime-state'),
+    get_project_scrathon: msg('tool-get-project-scrathon'),
+    block_catalog: msg('tool-block-catalog'),
+    apply_scripts: msg('tool-apply-scripts'),
+    apply_scrathon_edits: msg('tool-apply-scrathon-edits'),
+    delete_scripts: msg('tool-delete-scripts'),
+    create_variable: msg('tool-create-variable'),
+    rename_target: msg('tool-rename-target')
+  };
+
+  /** Tools that modify the project (approval prompt wording differs). */
+  const WRITE_TOOL_SET = new Set(['apply_scripts', 'apply_scrathon_edits', 'delete_scripts', 'create_variable', 'rename_target']);
+
+  /**
+   * Get a localized tool name.
+   * @param {string} name Tool name.
+   * @returns {string} Localized label.
+   */
+  const getToolLabel = name => TOOL_LABELS[name] || name;
+
+  /**
+   * Whether a scrollable element is scrolled near its bottom.
+   * @param {?HTMLElement} element Scrollable element.
+   * @param {number} [threshold] Distance in pixels.
+   * @returns {boolean} Near bottom.
+   */
+  const isElementNearBottom = function isElementNearBottom(element) {
+    let threshold = arguments.length > 1 && arguments[1] !== undefined ? arguments[1] : 40;
+    if (!element) return true;
+    return element.scrollHeight - element.scrollTop - element.clientHeight < threshold;
+  };
+
+  /**
+   * Whether the message list is scrolled near the bottom.
+   * @returns {boolean} Near bottom.
+   */
+  const isNearBottom = () => isElementNearBottom(messagesElement);
+
+  /**
+   * Scroll the message list to the bottom when auto-scroll is enabled.
+   * @param {boolean} [force] Re-enable auto-scroll and jump to the bottom.
+   */
+  const scrollToBottom = function scrollToBottom() {
+    let force = arguments.length > 0 && arguments[0] !== undefined ? arguments[0] : false;
+    if (!messagesElement) return;
+    if (force) autoScrollEnabled = true;
+    if (!autoScrollEnabled) return;
+    messagesElement.scrollTop = messagesElement.scrollHeight;
+  };
+
+  /**
+   * Update auto-scroll based on the user's scroll position.
+   */
+  const updateAutoScroll = () => {
+    autoScrollEnabled = isNearBottom();
+  };
+
+  /**
+   * Get a conversation's display title.
+   * @param {object} conversation Conversation.
+   * @returns {string} Display title.
+   */
+  const getConversationTitle = conversation => (0,_agent_conversations_js__WEBPACK_IMPORTED_MODULE_30__.getConversationTitle)(conversation, msg('conversation-untitled'));
+
+  /**
+   * Show the active conversation title in the panel header.
+   */
+  const updateHeaderTitle = () => {
+    if (!headingTextElement) return;
+    const title = getConversationTitle(findConversation(activeConversationId));
+    headingTextElement.textContent = title;
+    headingTextElement.title = title;
+  };
+
+  /**
+   * Update the narrow-layout conversation overlay and its toggle button.
+   */
+  const updateConversationPane = () => {
+    if (!chatContainer) return;
+    const open = !isWideLayout && conversationPaneOpen;
+    chatContainer.classList.toggle('sa-agent-conversation-open', open);
+    if (conversationListButton) {
+      const label = open ? msg('conversation-back') : msg('conversation-list');
+      if (conversationListIcon) conversationListIcon.src = open ? (0,_lib_tw_recolor_build_icon_back_svg__WEBPACK_IMPORTED_MODULE_5__["default"])() : (0,_lib_tw_recolor_build_icon_list_svg__WEBPACK_IMPORTED_MODULE_4__["default"])();
+      conversationListButton.title = label;
+      conversationListButton.setAttribute('aria-label', label);
+      conversationListButton.setAttribute('aria-expanded', String(open));
+    }
+  };
+
+  /**
+   * Switch between the split-pane and overlay conversation layouts.
+   */
+  const updateConversationLayout = () => {
+    if (!chatContainer) return;
+    const wide = chatContainer.clientWidth >= WIDE_LAYOUT_MIN_WIDTH;
+    isWideLayout = wide;
+    if (wide) conversationPaneOpen = false;
+    chatContainer.classList.toggle('sa-agent-wide', wide);
+    chatContainer.classList.toggle('sa-agent-narrow', !wide);
+    updateConversationPane();
+    requestAnimationFrame(() => scrollToBottom());
+  };
+
+  /**
+   * Toggle the conversation overlay in narrow layouts.
+   */
+  const toggleConversationPane = () => {
+    if (isWideLayout) return;
+    conversationPaneOpen = !conversationPaneOpen;
+    updateConversationPane();
+    if (conversationPaneOpen) {
+      renderConversationList();
+    } else if (inputElement) {
+      inputElement.focus();
+    }
+  };
+
+  /**
+   * Close the conversation overlay in narrow layouts.
+   */
+  const closeConversationPane = () => {
+    if (!conversationPaneOpen) return;
+    conversationPaneOpen = false;
+    updateConversationPane();
+    if (inputElement) inputElement.focus();
+  };
+
+  /**
+   * Create a clickable conversation title.
+   * @param {object} conversation Conversation.
+   * @returns {HTMLButtonElement} Title button.
+   */
+  const createConversationTitleButton = conversation => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'sa-agent-conversation-item-title';
+    const title = getConversationTitle(conversation);
+    button.textContent = title;
+    button.title = title;
+    button.addEventListener('click', () => {
+      if (conversation.id === activeConversationId) {
+        closeConversationPane();
+        return;
+      }
+      switchConversation(conversation.id);
+    });
+    return button;
+  };
+
+  /**
+   * Rename a conversation inline.
+   * @param {object} conversation Conversation.
+   * @param {HTMLButtonElement} titleButton Title button to replace.
+   */
+  const startRenamingConversation = (conversation, titleButton) => {
+    if (!titleButton || !titleButton.parentNode) return;
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'sa-agent-conversation-rename';
+    input.value = getConversationTitle(conversation);
+    input.setAttribute('aria-label', msg('conversation-rename'));
+    let finished = false;
+    const finish = save => {
+      if (finished) return;
+      finished = true;
+      const value = save ? input.value.trim() : '';
+      if (value) {
+        conversation.title = value;
+        persistConversations();
+      }
+      const replacement = createConversationTitleButton(conversation);
+      if (input.parentNode) input.parentNode.replaceChild(replacement, input);
+      updateHeaderTitle();
+    };
+    input.addEventListener('keydown', event => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        finish(true);
+      } else if (event.key === 'Escape') {
+        event.preventDefault();
+        finish(false);
+      }
+    });
+    input.addEventListener('blur', () => finish(true));
+    titleButton.parentNode.replaceChild(input, titleButton);
+    input.focus();
+    input.select();
+  };
+
+  /**
+   * Delete a conversation.
+   * @param {string} id Conversation id.
+   */
+  const deleteConversation = id => {
+    const conversation = findConversation(id);
+    if (!conversation) return;
+    pendingDeleteId = null;
+    approvedConversations.delete(id);
+    const wasActive = conversation.id === activeConversationId;
+    cancelCompression();
+    if (wasActive && busy) stopRequest();
+    const index = conversations.findIndex(item => item.id === id);
+    conversations = conversations.filter(item => item.id !== id);
+    if (wasActive) {
+      const next = conversations[Math.min(index, conversations.length - 1)] || conversations[0];
+      if (next) {
+        activeConversationId = next.id;
+        chatMessages = next.messages;
+        lastUsage = next.lastUsage || null;
+      } else {
+        const replacement = (0,_agent_conversations_js__WEBPACK_IMPORTED_MODULE_30__.createConversation)([]);
+        conversations = [replacement];
+        activeConversationId = replacement.id;
+        chatMessages = replacement.messages;
+        lastUsage = null;
+      }
+      liveTrace = [];
+      liveParts = [];
+      liveTraceElement = null;
+      clearStreaming();
+      renderMessages();
+      updateContextUsage();
+      setStatus('');
+      requestAnimationFrame(() => scrollToBottom(true));
+    }
+    persistConversations();
+    renderConversationList();
+  };
+
+  /**
+   * Populate the conversation list.
+   */
+  const renderConversationList = () => {
+    if (!conversationListElement) return;
+    const scrollTop = conversationListElement.scrollTop;
+    const ordered = conversations.slice().sort((a, b) => b.updatedAt - a.updatedAt);
+    conversationListElement.textContent = '';
+    const renderConversationItem = conversation => {
+      const item = document.createElement('div');
+      item.className = 'sa-agent-conversation-item';
+      item.setAttribute('role', 'listitem');
+      item.setAttribute('aria-current', conversation.id === activeConversationId ? 'true' : 'false');
+      if (conversation.id === activeConversationId) item.classList.add('sa-agent-conversation-item-active');
+      const titleButton = createConversationTitleButton(conversation);
+      const actions = document.createElement('div');
+      actions.className = 'sa-agent-conversation-item-actions';
+      const renameButton = document.createElement('button');
+      renameButton.type = 'button';
+      renameButton.className = 'sa-agent-conversation-action';
+      renameButton.appendChild(createIcon(_lib_tw_recolor_build_icon_rename_svg__WEBPACK_IMPORTED_MODULE_7__["default"], 'sa-agent-conversation-action-icon'));
+      renameButton.title = msg('conversation-rename');
+      renameButton.setAttribute('aria-label', msg('conversation-rename'));
+      renameButton.addEventListener('click', event => {
+        event.stopPropagation();
+        startRenamingConversation(conversation, item.querySelector('.sa-agent-conversation-item-title'));
+      });
+      const deleteButton = document.createElement('button');
+      deleteButton.type = 'button';
+      deleteButton.className = 'sa-agent-conversation-action';
+      deleteButton.appendChild(createIcon(_lib_tw_recolor_build_icon_trash_svg__WEBPACK_IMPORTED_MODULE_8__["default"], 'sa-agent-conversation-action-icon'));
+      deleteButton.title = msg('conversation-delete');
+      deleteButton.setAttribute('aria-label', msg('conversation-delete'));
+      deleteButton.addEventListener('click', event => {
+        event.stopPropagation();
+        pendingDeleteId = conversation.id;
+        renderConversationList();
+        const cancel = conversationListElement.querySelector('.sa-agent-delete-cancel');
+        if (cancel) cancel.focus();
+      });
+      actions.appendChild(renameButton);
+      actions.appendChild(deleteButton);
+      item.appendChild(titleButton);
+      item.appendChild(actions);
+      if (pendingDeleteId === conversation.id) {
+        item.classList.add('sa-agent-conversation-item-confirming');
+        const confirmation = document.createElement('div');
+        confirmation.className = 'sa-agent-delete-confirm';
+        confirmation.setAttribute('role', 'group');
+        const prompt = document.createElement('div');
+        prompt.textContent = msg('conversation-delete-confirm', {
+          title: getConversationTitle(conversation)
+        });
+        confirmation.appendChild(prompt);
+        const buttons = document.createElement('div');
+        buttons.className = 'sa-agent-delete-actions';
+        const cancel = document.createElement('button');
+        cancel.type = 'button';
+        cancel.className = 'sa-agent-tool-approval-button sa-agent-delete-cancel';
+        cancel.textContent = msg('cancel');
+        const dismiss = () => {
+          pendingDeleteId = null;
+          renderConversationList();
+          const restored = Array.from(conversationListElement.children).find(element => element.dataset.conversationId === conversation.id);
+          if (restored) restored.querySelector('.sa-agent-delete-button').focus();
+        };
+        cancel.addEventListener('click', dismiss);
+        confirmation.addEventListener('keydown', event => {
+          if (event.key === 'Escape') {
+            event.preventDefault();
+            event.stopPropagation();
+            dismiss();
+          }
+        });
+        const confirm = document.createElement('button');
+        confirm.type = 'button';
+        confirm.className = 'sa-agent-tool-approval-button sa-agent-delete-accept';
+        confirm.textContent = msg('conversation-delete');
+        confirm.addEventListener('click', () => {
+          deleteConversation(conversation.id);
+          const next = conversationListElement.querySelector('.sa-agent-conversation-item-title');
+          if (next) next.focus();
+        });
+        buttons.appendChild(cancel);
+        buttons.appendChild(confirm);
+        confirmation.appendChild(buttons);
+        item.appendChild(confirmation);
+      }
+      item.dataset.conversationId = conversation.id;
+      deleteButton.classList.add('sa-agent-delete-button');
+      conversationListElement.appendChild(item);
+    };
+    for (const conversation of ordered) {
+      renderConversationItem(conversation);
+    }
+    updateHeaderTitle();
+    autoApproveTools = approvedConversations.has(activeConversationId);
+    if (autoApproveInput) autoApproveInput.checked = autoApproveTools;
+    conversationListElement.scrollTop = scrollTop;
+    const activeItem = conversationListElement.querySelector('.sa-agent-conversation-item-active');
+    if (activeItem) {
+      const top = activeItem.offsetTop;
+      const bottom = top + activeItem.offsetHeight;
+      if (top < conversationListElement.scrollTop) {
+        conversationListElement.scrollTop = top;
+      } else if (bottom > conversationListElement.scrollTop + conversationListElement.clientHeight) {
+        conversationListElement.scrollTop = bottom - conversationListElement.clientHeight;
+      }
+    }
+  };
+
+  /**
+   * Shorten a project id for display.
+   * @param {string} id Project id.
+   * @returns {string} Display id.
+   */
+  const formatProjectId = id => {
+    const value = String(id || '');
+    if (!value) return msg('settings-project-unknown');
+    return value.length > 12 ? "".concat(value.slice(0, 8), "\u2026") : value;
+  };
+
+  /**
+   * Format a conversation timestamp.
+   * @param {number} timestamp Updated-at timestamp.
+   * @returns {string} Display date.
+   */
+  const formatConversationDate = timestamp => {
+    const value = Number(timestamp);
+    if (!Number.isFinite(value) || value <= 0) return '';
+    try {
+      return new Date(value).toLocaleString();
+    } catch (error) {
+      return '';
+    }
+  };
+
+  /**
+   * Delete a stored conversation, refreshing the chat when it belongs to the
+   * current project.
+   * @param {string} targetProjectId Project id.
+   * @param {string} conversationId Conversation id.
+   */
+  const deleteStoredConversation = (targetProjectId, conversationId) => {
+    if (!(0,_agent_conversations_js__WEBPACK_IMPORTED_MODULE_30__.removeConversation)(store, targetProjectId, conversationId)) return;
+    approvedConversations.delete(conversationId);
+    if (targetProjectId === projectId) {
+      if (busy) stopRequest();
+      conversations = (0,_agent_conversations_js__WEBPACK_IMPORTED_MODULE_30__.getProjectConversations)(store, projectId);
+      const next = conversations.find(conversation => conversation.id === store.activeByProject[projectId]) || conversations[0];
+      activeConversationId = next.id;
+      chatMessages = next.messages;
+      lastUsage = next.lastUsage || null;
+      liveTrace = [];
+      liveParts = [];
+      liveTraceElement = null;
+      clearStreaming();
+      renderMessages();
+      updateContextUsage();
+      setStatus('');
+      renderConversationList();
+    }
+    (0,_agent_conversations_js__WEBPACK_IMPORTED_MODULE_30__.saveStore)(store);
+    renderAllConversations();
+  };
+
+  /**
+   * Render the "all conversations (every project)" list in the settings panel.
+   */
+  const renderAllConversations = () => {
+    if (!allConversationsElement) return;
+    allConversationsElement.textContent = '';
+    const entries = (0,_agent_conversations_js__WEBPACK_IMPORTED_MODULE_30__.listAllConversations)(store);
+    if (entries.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'sa-agent-settings-hint';
+      empty.textContent = msg('settings-all-conversations-empty');
+      allConversationsElement.appendChild(empty);
+      return;
+    }
+    for (const entry of entries) {
+      const conversation = entry.conversation;
+      const row = document.createElement('div');
+      row.className = 'sa-agent-all-conversation';
+      if (entry.projectId === projectId) row.classList.add('sa-agent-all-conversation-current');
+      const main = document.createElement('div');
+      main.className = 'sa-agent-all-conversation-main';
+      const title = document.createElement('div');
+      title.className = 'sa-agent-all-conversation-title';
+      title.textContent = (0,_agent_conversations_js__WEBPACK_IMPORTED_MODULE_30__.getConversationTitle)(conversation, msg('conversation-untitled'));
+      const meta = document.createElement('div');
+      meta.className = 'sa-agent-all-conversation-meta';
+      meta.textContent = msg('settings-all-conversations-meta', {
+        project: formatProjectId(entry.projectId),
+        count: String(conversation.messages.length),
+        date: formatConversationDate(conversation.updatedAt)
+      });
+      main.appendChild(title);
+      main.appendChild(meta);
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'sa-agent-icon-button sa-agent-all-conversation-delete';
+      remove.title = msg('conversation-delete');
+      remove.setAttribute('aria-label', msg('conversation-delete'));
+      remove.appendChild(createIcon(_lib_tw_recolor_build_icon_trash_svg__WEBPACK_IMPORTED_MODULE_8__["default"], 'sa-agent-all-conversation-icon'));
+      remove.addEventListener('click', () => deleteStoredConversation(entry.projectId, conversation.id));
+      row.appendChild(main);
+      row.appendChild(remove);
+      allConversationsElement.appendChild(row);
+    }
+  };
+
+  /**
+   * Remove the in-flight streaming bubble.
+   */
+  const clearStreaming = () => {
+    if (streamingRenderFrame) {
+      cancelAnimationFrame(streamingRenderFrame);
+      streamingRenderFrame = 0;
+    }
+    if (streamingRow && streamingRow.parentNode) streamingRow.parentNode.removeChild(streamingRow);
+    streamingRow = null;
+    streamingBubble = null;
+    streamingText = '';
+    streamingReasoning = '';
+    streamingReasoningElement = null;
+    streamingReasoningBody = null;
+  };
+
+  /**
+   * Render accumulated streaming text as Markdown.
+   */
+  const renderStreamingBubble = () => {
+    streamingRenderFrame = 0;
+    if (!streamingRow) return;
+    const stick = isNearBottom() || autoScrollEnabled;
+    if (streamingReasoning) {
+      if (!streamingReasoningElement) {
+        streamingReasoningElement = buildReasoningElement(streamingReasoning, {}, true);
+        streamingReasoningBody = streamingReasoningElement.querySelector('.sa-agent-reasoning-body');
+        streamingRow.insertBefore(streamingReasoningElement, streamingBubble);
+      }
+      // Follow the newest reasoning tokens, but stop if the user scrolled up
+      // inside the reasoning box to read earlier text.
+      const followReasoning = isElementNearBottom(streamingReasoningBody);
+      streamingReasoningBody.textContent = '';
+      streamingReasoningBody.appendChild((0,_agent_markdown_js__WEBPACK_IMPORTED_MODULE_22__.renderMarkdown)(streamingReasoning));
+      if (followReasoning) {
+        streamingReasoningBody.scrollTop = streamingReasoningBody.scrollHeight;
+      }
+      streamingReasoningElement.querySelector('summary').textContent = msg(streamingText ? 'reasoning-title' : 'reasoning-active');
+    }
+    const content = streamingSanitize ? (0,_agent_dsl_js__WEBPACK_IMPORTED_MODULE_21__.replaceInternalIds)(vm, streamingText) : streamingText;
+    streamingBubble.textContent = '';
+    streamingBubble.appendChild((0,_agent_markdown_js__WEBPACK_IMPORTED_MODULE_22__.renderMarkdown)(content));
+    streamingBubble.hidden = !streamingText;
+    if (stick) scrollToBottom();
+  };
+
+  /**
+   * Append streaming text and update the live assistant bubble.
+   */
+  const updateStreaming = () => {
+    if (!messagesElement || !streamingText && !streamingReasoning) return;
+    const stick = isNearBottom();
+    if (!streamingRow || !streamingRow.isConnected) {
+      streamingRow = document.createElement('div');
+      streamingRow.className = 'sa-agent-message sa-agent-message-assistant sa-agent-streaming';
+      const role = document.createElement('div');
+      role.className = 'sa-agent-message-role';
+      role.textContent = msg('role-agent');
+      streamingBubble = document.createElement('div');
+      streamingBubble.className = 'sa-agent-bubble sa-agent-streaming-bubble';
+      streamingRow.appendChild(role);
+      streamingRow.appendChild(streamingBubble);
+      messagesElement.insertBefore(streamingRow, statusRow.parentNode === messagesElement ? statusRow : null);
+    }
+    if (!streamingRenderFrame) streamingRenderFrame = requestAnimationFrame(renderStreamingBubble);
+    if (stick) {
+      autoScrollEnabled = true;
+      scrollToBottom();
+    }
+  };
+
+  /**
+   * Find a live trace entry for an event.
+   * @param {object} event Agent event.
+   * @returns {object|null} Trace entry.
+   */
+  const findTraceEntry = event => {
+    if (Number.isInteger(event.traceIndex) && liveTrace[event.traceIndex]) {
+      return liveTrace[event.traceIndex];
+    }
+    if (!event.id) return null;
+    return liveTrace.find(item => item.id === event.id) || null;
+  };
+
+  /**
+   * Resolve a pending tool approval request.
+   * @param {string} id Tool call id.
+   * @param {boolean} allowed Whether the call is allowed.
+   */
+  const resolveToolApproval = (id, allowed) => {
+    const pending = approvalResolvers.get(id);
+    if (!pending) return;
+    approvalResolvers.delete(id);
+    if (pending.signal && pending.onAbort) {
+      pending.signal.removeEventListener('abort', pending.onAbort);
+    }
+    const entry = (Number.isInteger(pending.traceIndex) ? liveTrace[pending.traceIndex] : null) || liveTrace.find(item => item.id === id);
+    if (entry) {
+      entry.status = allowed ? 'pending' : 'denied';
+      if (!allowed) {
+        entry.ok = false;
+        entry.summary = {
+          kind: 'denied'
+        };
+        entry.preview = '';
+      }
+    }
+    renderLiveTrace();
+    pending.resolve(allowed);
+  };
+
+  /**
+   * Ask the user to approve a tool call.
+   * @param {object} options Approval options.
+   * @param {string} options.id Tool call id.
+   * @param {number} [options.traceIndex] Trace index.
+   * @param {AbortSignal} options.signal Abort signal.
+   * @returns {Promise<boolean>} Whether the call is allowed.
+   */
+  const requestToolApproval = _ref2 => {
+    let id = _ref2.id,
+      traceIndex = _ref2.traceIndex,
+      signal = _ref2.signal,
+      diff = _ref2.diff;
+    return new Promise(resolve => {
+      if (!id || signal && signal.aborted) {
+        resolve(false);
+        return;
+      }
+      if (autoApproveTools) {
+        resolve(true);
+        return;
+      }
+      const onAbort = () => {
+        if (!approvalResolvers.has(id)) return;
+        approvalResolvers.delete(id);
+        resolve(false);
+      };
+      if (signal) signal.addEventListener('abort', onAbort, {
+        once: true
+      });
+      approvalResolvers.set(id, {
+        resolve,
+        signal,
+        onAbort,
+        traceIndex,
+        diff
+      });
+      renderLiveTrace();
+    });
+  };
+
+  /** Keep disclosure state while live content is rebuilt. */
+  const rememberDisclosure = function rememberDisclosure(element, key) {
+    let defaultOpen = arguments.length > 2 && arguments[2] !== undefined ? arguments[2] : false;
+    const previous = disclosureElements.get(key);
+    element.open = previous ? previous.open : defaultOpen;
+    disclosureElements.set(key, element);
+  };
+
+  /** Render only reasoning text actually returned by the API. */
+  const buildReasoningElement = function buildReasoningElement(text, key) {
+    let active = arguments.length > 2 && arguments[2] !== undefined ? arguments[2] : false;
+    const details = document.createElement('details');
+    details.className = 'sa-agent-reasoning';
+    rememberDisclosure(details, key, active);
+    const summary = document.createElement('summary');
+    summary.textContent = msg(active ? 'reasoning-active' : 'reasoning-title');
+    const body = document.createElement('div');
+    body.className = 'sa-agent-reasoning-body';
+    body.appendChild((0,_agent_markdown_js__WEBPACK_IMPORTED_MODULE_22__.renderMarkdown)(text));
+    details.appendChild(summary);
+    details.appendChild(body);
+    return details;
+  };
+
+  /** Render assistant text and tool groups in their original order. */
+  const appendAssistantParts = function appendAssistantParts(row, parts) {
+    let interactive = arguments.length > 2 && arguments[2] !== undefined ? arguments[2] : false;
+    for (const part of parts) {
+      if (!part) continue;
+      if (part.type === 'tools' && Array.isArray(part.trace) && part.trace.length) {
+        appendTraceElements(row, part.trace, interactive);
+      } else if (part.type === 'response') {
+        if (part.reasoning) row.appendChild(buildReasoningElement(part.reasoning, part));
+        if (part.content) {
+          const bubble = document.createElement('div');
+          bubble.className = 'sa-agent-bubble';
+          renderFormattedContent(bubble, part.content);
+          row.appendChild(bubble);
+        }
+      }
+    }
+  };
+
+  /** Group consecutive tool calls without displacing preceding assistant text. */
+  const addLiveTool = entry => {
+    liveTrace.push(entry);
+    let part = liveParts[liveParts.length - 1];
+    if (!part || part.type !== 'tools') {
+      part = {
+        type: 'tools',
+        trace: []
+      };
+      liveParts.push(part);
+    }
+    part.trace.push(entry);
+  };
+
+  /** This permission belongs to the current conversation in this browser session. */
+  const setAutoApproveTools = allowed => {
+    autoApproveTools = allowed;
+    if (allowed) approvedConversations.add(activeConversationId);else approvedConversations.delete(activeConversationId);
+    if (autoApproveInput) autoApproveInput.checked = allowed;
+    if (allowed) Array.from(approvalResolvers.keys()).forEach(id => resolveToolApproval(id, true));
+  };
+
+  /**
+   * Remember the preferred diff view for newly rendered cards.
+   * @param {string} mode 'text' or 'blocks'.
+   */
+  const rememberDiffViewMode = mode => {
+    if (mode !== DIFF_VIEW_TEXT && mode !== DIFF_VIEW_BLOCKS) return;
+    diffViewMode = mode;
+    saveDiffViewMode(mode);
+  };
+
+  /** Lazily built renderers: they depend on helpers declared further down. */
+  let diffCardRenderer = null;
+  let traceRenderer = null;
+
+  /**
+   * Get the diff-card renderer.
+   * @returns {object} Renderer.
+   */
+  const getDiffCardRenderer = () => {
+    if (!diffCardRenderer) {
+      diffCardRenderer = (0,_ui_diff_card_js__WEBPACK_IMPORTED_MODULE_31__.createDiffCardRenderer)({
+        msg,
+        vm,
+        ensureBlockly,
+        getDiffViewMode: () => diffViewMode,
+        setDiffViewMode: rememberDiffViewMode,
+        icons: {
+          text: _lib_tw_recolor_build_icon_diff_text_svg__WEBPACK_IMPORTED_MODULE_15__["default"],
+          blocks: _lib_tw_recolor_build_icon_diff_blocks_svg__WEBPACK_IMPORTED_MODULE_16__["default"]
+        },
+        renderBlockPreview: _agent_block_preview_js__WEBPACK_IMPORTED_MODULE_26__.renderBlockPreview
+      });
+    }
+    return diffCardRenderer;
+  };
+
+  /**
+   * Get the tool-trace renderer.
+   * @returns {object} Renderer.
+   */
+  const getTraceRenderer = () => {
+    if (!traceRenderer) {
+      const diffCards = getDiffCardRenderer();
+      traceRenderer = (0,_ui_tool_trace_js__WEBPACK_IMPORTED_MODULE_32__.createTraceRenderer)({
+        msg,
+        vm,
+        getBlockLabel: _agent_dsl_js__WEBPACK_IMPORTED_MODULE_21__.getBlockLabel,
+        getToolLabel,
+        writeToolSet: WRITE_TOOL_SET,
+        buildDiffCard: diffCards.buildDiffCard,
+        buildDiffViewToggle: diffCards.buildDiffViewToggle,
+        attachDiffView: diffCards.attachDiffView,
+        resolveToolApproval,
+        setAutoApproveTools,
+        rememberDisclosure
+      });
+    }
+    return traceRenderer;
+  };
+
+  /**
+   * Build a diff card.
+   * @param {object} diff Diff payload.
+   * @returns {HTMLElement} Card element.
+   */
+  const buildDiffCard = diff => getDiffCardRenderer().buildDiffCard(diff);
+
+  /**
+   * Append tool trace entries to a message row.
+   * @param {HTMLElement} container Message row.
+   * @param {Array<object>} trace Trace entries.
+   * @param {boolean} [interactive] Whether approval controls are active.
+   */
+  const appendTraceElements = function appendTraceElements(container, trace) {
+    let interactive = arguments.length > 2 && arguments[2] !== undefined ? arguments[2] : false;
+    return getTraceRenderer().appendTraceElements(container, trace, interactive);
+  };
 
   /**
    * Render the in-flight tool activity panel.
@@ -12538,16 +14507,16 @@ const createIcon = (iconSource, className) => {
     if (busy) stopRequest();
     saveCurrentHistory();
     const current = findConversation(activeConversationId);
-    const baseTitle = current && current.title ? current.title : makeConversationTitle(((_chatMessages$targetI = chatMessages[targetIndex]) === null || _chatMessages$targetI === void 0 ? void 0 : _chatMessages$targetI.content) || '');
+    const baseTitle = current && current.title ? current.title : (0,_agent_conversations_js__WEBPACK_IMPORTED_MODULE_30__.makeConversationTitle)(((_chatMessages$targetI = chatMessages[targetIndex]) === null || _chatMessages$targetI === void 0 ? void 0 : _chatMessages$targetI.content) || '');
     const branchTitle = "".concat(msg('branch-prefix')).concat(baseTitle);
     const branchedMessages = chatMessages.slice(0, targetIndex + 1).map(m => _objectSpread({}, m));
-    const conversation = createConversation(branchedMessages);
+    const conversation = (0,_agent_conversations_js__WEBPACK_IMPORTED_MODULE_30__.createConversation)(branchedMessages);
     conversation.title = branchTitle;
     pendingDeleteId = null;
     if (sessionMenu) sessionMenu.open = false;
     conversations.unshift(conversation);
     activeConversationId = conversation.id;
-    conversations = trimConversations(conversations, activeConversationId);
+    conversations = (0,_agent_conversations_js__WEBPACK_IMPORTED_MODULE_30__.trimConversations)(conversations, activeConversationId);
     chatMessages = conversation.messages;
     lastUsage = null;
     liveTrace = [];
@@ -12877,12 +14846,12 @@ const createIcon = (iconSource, className) => {
       if (inputElement) inputElement.focus();
       return;
     }
-    const conversation = createConversation([]);
+    const conversation = (0,_agent_conversations_js__WEBPACK_IMPORTED_MODULE_30__.createConversation)([]);
     pendingDeleteId = null;
     if (sessionMenu) sessionMenu.open = false;
     conversations.unshift(conversation);
     activeConversationId = conversation.id;
-    conversations = trimConversations(conversations, activeConversationId);
+    conversations = (0,_agent_conversations_js__WEBPACK_IMPORTED_MODULE_30__.trimConversations)(conversations, activeConversationId);
     chatMessages = conversation.messages;
     lastUsage = null;
     liveTrace = [];
@@ -12948,6 +14917,7 @@ const createIcon = (iconSource, className) => {
         signal: controller.signal,
         requestApproval: requestToolApproval,
         writeEnabled,
+        maxSteps: config.maxSteps,
         onEvent: event => {
           if (!busy || generation !== requestGeneration || conversationId !== activeConversationId) return;
           if (event.type === 'thinking') {
@@ -13108,14 +15078,14 @@ const createIcon = (iconSource, className) => {
   const buildPreviewConfig = () => {
     const models = getModelsFromInput();
     let model = config.model;
-    if (!models.includes(model)) model = models[0] || DEFAULT_CONFIG.model;
+    if (!models.includes(model)) model = models[0] || _agent_config_js__WEBPACK_IMPORTED_MODULE_29__.DEFAULT_CONFIG.model;
     return _objectSpread(_objectSpread({}, config), {}, {
-      apiUrl: buildApiEndpoint(apiUrlInput ? apiUrlInput.value : config.apiUrl),
+      apiUrl: (0,_agent_config_js__WEBPACK_IMPORTED_MODULE_29__.buildApiEndpoint)(apiUrlInput ? apiUrlInput.value : config.apiUrl),
       model,
       stream: streamInput ? Boolean(streamInput.checked) : config.stream !== false,
-      temperature: Math.max(0, Math.min(2, Number(temperatureInput.value))),
-      maxTokens: Math.max(1, Math.min(32000, Number(maxTokensInput.value) || DEFAULT_CONFIG.maxTokens)),
-      reasoningEffort: capabilitySelect ? capabilitySelect.value : config.reasoningEffort
+      temperature: (0,_agent_config_js__WEBPACK_IMPORTED_MODULE_29__.clampNumber)(temperatureInput.value, 0, 2, config.temperature),
+      maxTokens: (0,_agent_config_js__WEBPACK_IMPORTED_MODULE_29__.clampNumber)(maxTokensInput.value, 1, 32000, config.maxTokens),
+      reasoningEffort: config.reasoningEffort
     });
   };
 
@@ -13125,7 +15095,7 @@ const createIcon = (iconSource, className) => {
   const updateEndpointHint = () => {
     if (!apiUrlHint || !apiUrlInput) return;
     apiUrlHint.textContent = msg('settings-endpoint-hint', {
-      url: buildApiEndpoint(apiUrlInput.value)
+      url: (0,_agent_config_js__WEBPACK_IMPORTED_MODULE_29__.buildApiEndpoint)(apiUrlInput.value)
     });
   };
 
@@ -13162,7 +15132,7 @@ const createIcon = (iconSource, className) => {
    */
   const populateSettings = () => {
     if (!apiUrlInput) return;
-    apiUrlInput.value = getApiBaseUrl(config.apiUrl);
+    apiUrlInput.value = (0,_agent_config_js__WEBPACK_IMPORTED_MODULE_29__.getApiBaseUrl)(config.apiUrl);
     apiKeyInput.value = config.apiKey;
     if (modelsInput) modelsInput.value = config.models || config.model || '';
     headersInput.value = JSON.stringify(config.headers || {}, null, 2);
@@ -13171,9 +15141,11 @@ const createIcon = (iconSource, className) => {
     if (temperatureInput) temperatureInput.value = String(config.temperature);
     if (maxTokensInput) maxTokensInput.value = String(config.maxTokens);
     if (retriesInput) retriesInput.value = String(config.retries);
-    if (capabilitySelect) capabilitySelect.value = config.reasoningEffort || 'default';
+    if (maxStepsInput) maxStepsInput.value = String(config.maxSteps);
+    if (contextWindowInput) contextWindowInput.value = String(config.contextWindow);
     updateEndpointHint();
     updateRequestPreview();
+    renderAllConversations();
     settingsErrorElement.textContent = '';
     settingsErrorElement.style.display = 'none';
   };
@@ -13211,10 +15183,10 @@ const createIcon = (iconSource, className) => {
         if (!parsedHeaders || typeof parsedHeaders !== 'object' || Array.isArray(parsedHeaders)) {
           throw new Error('Invalid headers');
         }
-        for (const _ref8 of Object.entries(parsedHeaders)) {
-          var _ref9 = _slicedToArray(_ref8, 2);
-          const key = _ref9[0];
-          const value = _ref9[1];
+        for (const _ref3 of Object.entries(parsedHeaders)) {
+          var _ref4 = _slicedToArray(_ref3, 2);
+          const key = _ref4[0];
+          const value = _ref4[1];
           if (typeof value !== 'string') throw new Error('Invalid headers');
           headers[key] = value;
         }
@@ -13229,23 +15201,26 @@ const createIcon = (iconSource, className) => {
     const modelList = getConfiguredModels();
     let activeModel = config.model;
     if (!modelList.includes(activeModel)) {
-      activeModel = modelList[0] || DEFAULT_CONFIG.model;
+      activeModel = modelList[0] || _agent_config_js__WEBPACK_IMPORTED_MODULE_29__.DEFAULT_CONFIG.model;
     }
     config = {
-      apiUrl: buildApiEndpoint(apiUrlInput.value),
+      apiUrl: (0,_agent_config_js__WEBPACK_IMPORTED_MODULE_29__.buildApiEndpoint)(apiUrlInput.value),
       apiKey: apiKeyInput.value.trim(),
       model: activeModel,
       models: rawModels,
       headers,
       stream: streamInput ? Boolean(streamInput.checked) : config.stream !== false,
-      temperature: Math.max(0, Math.min(2, Number(temperatureInput.value))),
-      maxTokens: Math.max(1, Math.min(32000, Number(maxTokensInput.value) || DEFAULT_CONFIG.maxTokens)),
-      retries: Math.max(0, Math.min(5, Number(retriesInput.value))),
-      reasoningEffort: capabilitySelect ? capabilitySelect.value : config.reasoningEffort,
-      streamIdleTimeoutMs: typeof config.streamIdleTimeoutMs === 'number' ? config.streamIdleTimeoutMs : DEFAULT_CONFIG.streamIdleTimeoutMs
+      temperature: (0,_agent_config_js__WEBPACK_IMPORTED_MODULE_29__.clampNumber)(temperatureInput.value, 0, 2, config.temperature),
+      maxTokens: (0,_agent_config_js__WEBPACK_IMPORTED_MODULE_29__.clampNumber)(maxTokensInput.value, 1, 32000, config.maxTokens),
+      retries: (0,_agent_config_js__WEBPACK_IMPORTED_MODULE_29__.clampNumber)(retriesInput.value, 0, 5, config.retries),
+      maxSteps: (0,_agent_config_js__WEBPACK_IMPORTED_MODULE_29__.clampNumber)(maxStepsInput && maxStepsInput.value, 1, _agent_config_js__WEBPACK_IMPORTED_MODULE_29__.MAX_ALLOWED_STEPS, config.maxSteps),
+      contextWindow: (0,_agent_config_js__WEBPACK_IMPORTED_MODULE_29__.clampNumber)(contextWindowInput && contextWindowInput.value, 1000, _agent_config_js__WEBPACK_IMPORTED_MODULE_29__.MAX_ALLOWED_CONTEXT_WINDOW, config.contextWindow),
+      reasoningEffort: config.reasoningEffort,
+      streamIdleTimeoutMs: typeof config.streamIdleTimeoutMs === 'number' ? config.streamIdleTimeoutMs : _agent_config_js__WEBPACK_IMPORTED_MODULE_29__.DEFAULT_CONFIG.streamIdleTimeoutMs
     };
-    saveConfig(config);
+    (0,_agent_config_js__WEBPACK_IMPORTED_MODULE_29__.saveConfig)(config);
     updateModelSelector();
+    updateContextUsage();
     closeSettingsPanel();
     setStatus(msg('settings-saved'));
   };
@@ -13276,12 +15251,48 @@ const createIcon = (iconSource, className) => {
     form.className = 'sa-agent-settings';
 
     /**
-     * Add a labeled field to the settings form.
+     * Add a titled section to the settings form.
+     * @param {string} titleText Section title.
+     * @param {string} [hintText] Optional section description.
+     * @returns {HTMLElement} Section element.
+     */
+    const addSection = (titleText, hintText) => {
+      const section = document.createElement('section');
+      section.className = 'sa-agent-settings-section';
+      const title = document.createElement('div');
+      title.className = 'sa-agent-settings-section-title';
+      title.textContent = titleText;
+      section.appendChild(title);
+      if (hintText) {
+        const hint = document.createElement('div');
+        hint.className = 'sa-agent-settings-hint';
+        hint.textContent = hintText;
+        section.appendChild(hint);
+      }
+      form.appendChild(section);
+      return section;
+    };
+
+    /**
+     * Add a two-column grid for short numeric fields.
+     * @param {HTMLElement} container Parent section.
+     * @returns {HTMLElement} Grid element.
+     */
+    const addGrid = container => {
+      const grid = document.createElement('div');
+      grid.className = 'sa-agent-settings-grid';
+      container.appendChild(grid);
+      return grid;
+    };
+
+    /**
+     * Add a labeled field to a container.
+     * @param {HTMLElement} container Parent element.
      * @param {string} labelText Field label.
      * @param {HTMLElement} field Field element.
      * @returns {HTMLLabelElement} Field wrapper.
      */
-    const addField = (labelText, field) => {
+    const addField = (container, labelText, field) => {
       const label = document.createElement('label');
       label.className = 'sa-agent-settings-field';
       if (field.type === 'checkbox') label.classList.add('sa-agent-settings-field-toggle');
@@ -13290,14 +15301,29 @@ const createIcon = (iconSource, className) => {
       labelSpan.textContent = labelText;
       label.appendChild(labelSpan);
       label.appendChild(field);
-      form.appendChild(label);
+      container.appendChild(label);
       return label;
     };
+
+    /** Field factory shared by the numeric inputs. */
+    const numberInput = (min, max, step) => {
+      const input = document.createElement('input');
+      input.className = 'sa-agent-settings-input';
+      input.type = 'number';
+      input.min = String(min);
+      input.max = String(max);
+      input.step = String(step);
+      return input;
+    };
+
+    // --- Connection -------------------------------------------------------
+    const connectionSection = addSection(msg('settings-section-connection'));
     apiUrlInput = document.createElement('input');
     apiUrlInput.className = 'sa-agent-settings-input';
     apiUrlInput.type = 'url';
     apiUrlInput.spellcheck = false;
-    const apiUrlField = addField(msg('api-url'), apiUrlInput);
+    apiUrlInput.placeholder = 'https://api.openai.com/v1';
+    const apiUrlField = addField(connectionSection, msg('api-url'), apiUrlInput);
     apiUrlHint = document.createElement('div');
     apiUrlHint.className = 'sa-agent-settings-hint';
     apiUrlField.appendChild(apiUrlHint);
@@ -13305,66 +15331,74 @@ const createIcon = (iconSource, className) => {
     apiKeyInput.className = 'sa-agent-settings-input';
     apiKeyInput.type = 'password';
     apiKeyInput.autocomplete = 'off';
-    addField(msg('api-key'), apiKeyInput);
+    addField(connectionSection, msg('api-key'), apiKeyInput);
+
+    // --- Model ------------------------------------------------------------
+    const modelSection = addSection(msg('settings-section-model'));
     modelsInput = document.createElement('textarea');
     modelsInput.className = 'sa-agent-settings-input sa-agent-settings-textarea';
     modelsInput.style.minHeight = '70px';
     modelsInput.spellcheck = false;
     modelsInput.placeholder = 'gpt-4o-mini\ngpt-4o\nclaude-3-7-sonnet';
-    addField(msg('settings-models'), modelsInput);
-    temperatureInput = document.createElement('input');
-    temperatureInput.className = 'sa-agent-settings-input';
-    temperatureInput.type = 'number';
-    temperatureInput.min = '0';
-    temperatureInput.max = '2';
-    temperatureInput.step = '0.1';
-    addField(msg('settings-temperature'), temperatureInput);
-    maxTokensInput = document.createElement('input');
-    maxTokensInput.className = 'sa-agent-settings-input';
-    maxTokensInput.type = 'number';
-    maxTokensInput.min = '1';
-    maxTokensInput.max = '32000';
-    maxTokensInput.step = '100';
-    addField(msg('settings-max-tokens'), maxTokensInput);
-    retriesInput = document.createElement('input');
-    retriesInput.className = 'sa-agent-settings-input';
-    retriesInput.type = 'number';
-    retriesInput.min = '0';
-    retriesInput.max = '5';
-    retriesInput.step = '1';
-    addField(msg('settings-retries'), retriesInput);
-    capabilitySelect = document.createElement('select');
-    capabilitySelect.className = 'sa-agent-settings-input sa-agent-settings-select';
-    for (const effort of REASONING_EFFORTS) {
-      const option = document.createElement('option');
-      option.value = effort;
-      option.textContent = effort;
-      capabilitySelect.appendChild(option);
-    }
-    const capabilityField = addField(msg('settings-capability'), capabilitySelect);
-    const capabilityHint = document.createElement('div');
-    capabilityHint.className = 'sa-agent-settings-hint';
-    capabilityHint.textContent = msg('settings-capability-hint');
-    capabilityField.appendChild(capabilityHint);
+    addField(modelSection, msg('settings-models'), modelsInput);
+    const samplingGrid = addGrid(modelSection);
+    temperatureInput = numberInput(0, 2, 0.1);
+    addField(samplingGrid, msg('settings-temperature'), temperatureInput);
+    maxTokensInput = numberInput(1, 32000, 100);
+    addField(samplingGrid, msg('settings-max-tokens'), maxTokensInput);
+    const effortHint = document.createElement('div');
+    effortHint.className = 'sa-agent-settings-hint';
+    effortHint.textContent = msg('settings-effort-moved');
+    modelSection.appendChild(effortHint);
+
+    // --- Request ----------------------------------------------------------
+    const requestSection = addSection(msg('settings-section-request'));
+    const behaviourGrid = addGrid(requestSection);
+    retriesInput = numberInput(0, 5, 1);
+    addField(behaviourGrid, msg('settings-retries'), retriesInput);
+    maxStepsInput = numberInput(1, _agent_config_js__WEBPACK_IMPORTED_MODULE_29__.MAX_ALLOWED_STEPS, 1);
+    addField(behaviourGrid, msg('settings-max-steps'), maxStepsInput);
+    const maxStepsHint = document.createElement('div');
+    maxStepsHint.className = 'sa-agent-settings-hint';
+    maxStepsHint.textContent = msg('settings-max-steps-hint');
+    requestSection.appendChild(maxStepsHint);
+    contextWindowInput = numberInput(1000, _agent_config_js__WEBPACK_IMPORTED_MODULE_29__.MAX_ALLOWED_CONTEXT_WINDOW, 1000);
+    const contextWindowField = addField(requestSection, msg('settings-context-window'), contextWindowInput);
+    const contextWindowHint = document.createElement('div');
+    contextWindowHint.className = 'sa-agent-settings-hint';
+    contextWindowHint.textContent = msg('settings-context-window-hint');
+    contextWindowField.appendChild(contextWindowHint);
     streamInput = document.createElement('input');
     streamInput.className = 'sa-agent-settings-checkbox';
     streamInput.type = 'checkbox';
-    addField(msg('settings-stream'), streamInput);
+    addField(requestSection, msg('settings-stream'), streamInput);
     headersInput = document.createElement('textarea');
     headersInput.className = 'sa-agent-settings-input sa-agent-settings-textarea';
     headersInput.spellcheck = false;
-    addField(msg('extra-headers'), headersInput);
-    const previewLabel = document.createElement('div');
-    previewLabel.className = 'sa-agent-settings-label';
-    previewLabel.textContent = msg('settings-request-preview');
-    form.appendChild(previewLabel);
-    requestPreviewElement = document.createElement('pre');
-    requestPreviewElement.className = 'sa-agent-settings-request-json';
-    form.appendChild(requestPreviewElement);
+    addField(requestSection, msg('extra-headers'), headersInput);
+
+    // --- Conversations ----------------------------------------------------
+    const conversationSection = addSection(msg('settings-section-conversations'), msg('settings-all-conversations-hint'));
+    allConversationsElement = document.createElement('div');
+    allConversationsElement.className = 'sa-agent-all-conversations';
+    conversationSection.appendChild(allConversationsElement);
+
+    // --- Debug ------------------------------------------------------------
+    const debugSection = addSection(msg('settings-section-debug'));
+    const previewDetails = document.createElement('details');
+    previewDetails.className = 'sa-agent-settings-details';
+    const previewSummary = document.createElement('summary');
+    previewSummary.className = 'sa-agent-settings-details-summary';
+    previewSummary.textContent = msg('settings-request-preview');
+    previewDetails.appendChild(previewSummary);
     const previewHint = document.createElement('div');
     previewHint.className = 'sa-agent-settings-hint';
     previewHint.textContent = msg('settings-request-preview-hint');
-    form.appendChild(previewHint);
+    previewDetails.appendChild(previewHint);
+    requestPreviewElement = document.createElement('pre');
+    requestPreviewElement.className = 'sa-agent-settings-request-json';
+    previewDetails.appendChild(requestPreviewElement);
+    debugSection.appendChild(previewDetails);
     form.addEventListener('input', () => {
       updateEndpointHint();
       scheduleRequestPreview();
@@ -13465,18 +15499,36 @@ const createIcon = (iconSource, className) => {
       const result = {
         blockIds: [],
         deleted: 0,
-        id: undefined
+        id: undefined,
+        patched: []
       };
+
+      // The tool call was prepared against a specific project and target. If the
+      // user loaded another project while the model was thinking, the ids in the
+      // payload no longer exist: refuse instead of writing into an unrelated
+      // project. The model can re-read and retry.
+      const currentProjectId = resolveProjectId();
+      if (meta.projectId && currentProjectId && meta.projectId !== currentProjectId) {
+        throw new Error('The project changed since this edit was prepared, so nothing was applied. Re-read the project and try again.');
+      }
+      if (meta.targetId && vm.runtime && typeof vm.runtime.getTargetById === 'function' && !vm.runtime.getTargetById(meta.targetId)) {
+        throw new Error("The target this edit belongs to no longer exists in the project (".concat(meta.targetId, "). Re-read the project and try again."));
+      }
       const hasBlocks = Boolean(xml && xml.trim());
       const hasDeletes = Array.isArray(meta.deleteScriptIds) && meta.deleteScriptIds.length > 0;
+      const hasReplacements = Array.isArray(meta.replaceScripts) && meta.replaceScripts.length > 0;
       const hasLocalDecl = Array.isArray(meta.declarations) && meta.declarations.some(decl => decl && decl.isLocal);
-      const needEditingTarget = hasBlocks || hasDeletes || hasLocalDecl;
+      const needEditingTarget = hasBlocks || hasDeletes || hasReplacements || hasLocalDecl;
       const requestedTargetId = meta.targetId || (vm.editingTarget ? vm.editingTarget.id : null);
       if (needEditingTarget && requestedTargetId && vm.editingTarget && requestedTargetId !== vm.editingTarget.id) {
         vm.setEditingTarget(requestedTargetId);
         // Let the GUI reload the workspace for the new editing target.
         await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       }
+
+      // The workspace may have been rebuilt for the new editing target; always
+      // operate on the current one so script ids resolve against the right DOM.
+      let targetWorkspace = getMainWorkspace(Blockly) || workspace;
       Blockly.Events.setGroup(true);
       try {
         // 1. Create declared variables/lists/broadcasts.
@@ -13489,8 +15541,8 @@ const createIcon = (iconSource, className) => {
             const type = decl.type || '';
             const isLocal = Boolean(decl.isLocal);
             const isCloud = Boolean(decl.isCloud);
-            workspace.createVariable(decl.name, type, decl.id, isLocal, isCloud);
-            const model = workspace.getVariableById ? workspace.getVariableById(decl.id) : null;
+            targetWorkspace.createVariable(decl.name, type, decl.id, isLocal, isCloud);
+            const model = targetWorkspace.getVariableById ? targetWorkspace.getVariableById(decl.id) : null;
             if (model && typeof Blockly.Events.fire === 'function') {
               Blockly.Events.fire(new Blockly.Events.VarCreate(model));
             }
@@ -13503,17 +15555,38 @@ const createIcon = (iconSource, className) => {
           if (targetId) vm.renameSprite(targetId, String(meta.renameTarget));
         }
 
-        // 3. Delete requested scripts first (so replacing a script is safe).
+        // 3. Delete scripts requested by delete_scripts.
         if (Array.isArray(meta.deleteScriptIds)) {
           for (const scriptId of meta.deleteScriptIds) {
-            if (disposeScript(Blockly, workspace, scriptId)) result.deleted++;
+            if (disposeScript(Blockly, targetWorkspace, scriptId)) result.deleted++;
+          }
+          if (result.deleted < meta.deleteScriptIds.length) {
+            throw new Error("Could not delete ".concat(meta.deleteScriptIds.length - result.deleted, " script(s): they are not in the ") + 'editor workspace for this sprite. Re-read the project and try again.');
           }
         }
 
-        // 4. Load new blocks from XML.
+        // 4. Patch existing scripts in place (apply_scrathon_edits). The hat and
+        //    every unchanged block keep their identity, position and comments, so
+        //    the user sees a minimal diff instead of a regenerated script.
+        if (Array.isArray(meta.replaceScripts)) {
+          for (const item of meta.replaceScripts) {
+            if (!item || !item.scriptId) continue;
+            const stats = (0,_agent_script_patcher_js__WEBPACK_IMPORTED_MODULE_28__.patchScript)({
+              Blockly,
+              workspace: targetWorkspace,
+              scriptId: item.scriptId,
+              xml: item.xml
+            });
+            result.patched.push(_objectSpread({
+              scriptId: item.scriptId
+            }, stats));
+          }
+        }
+
+        // 5. Load brand new blocks from XML (apply_scripts).
         if (xml && xml.trim()) {
           const dom = Blockly.Xml.textToDom(xml);
-          const ids = Blockly.Xml.domToWorkspace(dom.documentElement || dom, workspace);
+          const ids = Blockly.Xml.domToWorkspace(dom.documentElement || dom, targetWorkspace);
           if (Array.isArray(ids)) result.blockIds = ids;
         }
       } finally {
@@ -13526,7 +15599,7 @@ const createIcon = (iconSource, className) => {
     writeQueue = next.catch(() => {});
     return next;
   };
-  (0,_agent_writer_js__WEBPACK_IMPORTED_MODULE_29__.setApplier)(applyWrite);
+  (0,_agent_writer_js__WEBPACK_IMPORTED_MODULE_27__.setApplier)(applyWrite);
 
   /**
    * Build the conversation UI.
@@ -13636,7 +15709,7 @@ const createIcon = (iconSource, className) => {
     scrathonButton.appendChild(createIcon(_lib_tw_recolor_build_icon_exchange_svg__WEBPACK_IMPORTED_MODULE_17__["default"], 'sa-agent-scrathon-icon'));
     scrathonButton.addEventListener('click', () => {
       if (!scrathonWindow) {
-        scrathonWindow = (0,_agent_scrathon_window_js__WEBPACK_IMPORTED_MODULE_26__.createScrathonWindow)({
+        scrathonWindow = (0,_agent_scrathon_window_js__WEBPACK_IMPORTED_MODULE_25__.createScrathonWindow)({
           vm,
           msg
         });
@@ -13683,8 +15756,6 @@ const createIcon = (iconSource, className) => {
     sessionPanel.appendChild(sessionTitle);
     const contextBar = document.createElement('div');
     contextBar.className = 'sa-agent-context-bar';
-    contextElement = document.createElement('span');
-    contextElement.className = 'sa-agent-context-text';
     compressButton = document.createElement('button');
     compressButton.type = 'button';
     compressButton.className = 'sa-agent-button sa-agent-button-secondary sa-agent-compress-button';
@@ -13693,7 +15764,6 @@ const createIcon = (iconSource, className) => {
       sessionMenu.open = false;
       compressContext().catch(() => {});
     });
-    contextBar.appendChild(contextElement);
     contextBar.appendChild(compressButton);
     sessionPanel.appendChild(contextBar);
     const permissionLabel = document.createElement('label');
@@ -13717,9 +15787,6 @@ const createIcon = (iconSource, className) => {
         sessionMenu.open = false;
         sessionSummary.focus();
       }
-    });
-    document.addEventListener('pointerdown', event => {
-      if (sessionMenu.open && !sessionMenu.contains(event.target)) sessionMenu.open = false;
     });
     const composer = document.createElement('div');
     composer.className = 'sa-agent-composer';
@@ -13761,7 +15828,7 @@ const createIcon = (iconSource, className) => {
     modelSelectElement.setAttribute('aria-label', msg('model-switch'));
     modelSelectElement.addEventListener('change', () => {
       config.model = modelSelectElement.value;
-      saveConfig(config);
+      (0,_agent_config_js__WEBPACK_IMPORTED_MODULE_29__.saveConfig)(config);
     });
     modelSelectWrapper.appendChild(modelSelectElement);
     toolbarLeft.appendChild(modelSelectWrapper);
@@ -13782,6 +15849,20 @@ const createIcon = (iconSource, className) => {
     sendButton.addEventListener('click', () => {
       sendMessage(inputElement.value).catch(() => {});
     });
+
+    // Context dial: a ring-only button sitting next to Send. Clicking it opens
+    // the usage breakdown and the reasoning-effort slider.
+    contextDial = (0,_ui_context_dial_js__WEBPACK_IMPORTED_MODULE_33__.createContextDial)({
+      msg,
+      formatTokens: formatTokenCount,
+      getEffort: () => config.reasoningEffort || 'default',
+      onEffortChange: level => {
+        config.reasoningEffort = level;
+        (0,_agent_config_js__WEBPACK_IMPORTED_MODULE_29__.saveConfig)(config);
+        updateRequestPreview();
+      }
+    });
+    toolbarRight.appendChild(contextDial.element);
     toolbarRight.appendChild(stopButton);
     toolbarRight.appendChild(sendButton);
     composerToolbar.appendChild(toolbarLeft);
@@ -13816,6 +15897,7 @@ const createIcon = (iconSource, className) => {
     chatContainer.appendChild(chatContentElement);
     buildSettingsPanel();
     updateComposer();
+    updateContextUsage();
     resizeInput();
     updatePositionControls();
     updateConversationLayout();
@@ -13823,10 +15905,6 @@ const createIcon = (iconSource, className) => {
       conversationLayoutObserver = new ResizeObserver(updateConversationLayout);
       conversationLayoutObserver.observe(chatContainer);
     }
-    window.addEventListener('resize', () => {
-      updateConversationLayout();
-      resizeInput();
-    });
     requestAnimationFrame(updateConversationLayout);
     renderConversationList();
     renderMessages();
@@ -14105,6 +16183,116 @@ const createIcon = (iconSource, className) => {
     }
     updateToggleButtonPlacement();
   };
+
+  /** Window/document listeners that must not outlive a disabled addon. */
+  const uiListeners = [];
+  let runtimeProjectListenerAttached = false;
+
+  /**
+   * Register a listener and remember it for {@link detachUiListeners}.
+   * @param {object} target Event target.
+   * @param {string} type Event type.
+   * @param {Function} handler Handler.
+   */
+  const listen = (target, type, handler) => {
+    if (!target || typeof target.addEventListener !== 'function') return;
+    target.addEventListener(type, handler, {
+      passive: type === 'pointerdown'
+    });
+    uiListeners.push({
+      target,
+      type,
+      handler
+    });
+  };
+
+  /** Close the session menu when clicking outside it. */
+  const handleDocumentPointerDown = event => {
+    if (sessionMenu && sessionMenu.open && !sessionMenu.contains(event.target)) sessionMenu.open = false;
+    if (contextDial) contextDial.closeIfOutside(event.target);
+  };
+
+  /** Keep the composer and conversation pane sized to the panel. */
+  const handleWindowResize = () => {
+    updateConversationLayout();
+    resizeInput();
+    if (contextDial) contextDial.reposition();
+  };
+
+  /** React to layout changes made in the editor settings. */
+  const handleStorageChange = event => {
+    if (event.key !== 'AESettings') return;
+    handleLayoutChange().catch(() => {});
+  };
+
+  /**
+   * Switch the conversation context when another project is loaded.
+   */
+  const handleProjectLoaded = () => {
+    const nextProjectId = resolveProjectId();
+    if (nextProjectId === projectId) return;
+    cancelCompression();
+    if (busy) stopRequest();
+    saveCurrentHistory();
+    projectId = nextProjectId;
+    store = (0,_agent_conversations_js__WEBPACK_IMPORTED_MODULE_30__.loadStore)(projectId);
+    conversations = (0,_agent_conversations_js__WEBPACK_IMPORTED_MODULE_30__.getProjectConversations)(store, projectId);
+    activeConversationId = store.activeByProject[projectId] || conversations[0].id;
+    const conversation = findConversation(activeConversationId) || conversations[0];
+    activeConversationId = conversation.id;
+    chatMessages = conversation.messages;
+    lastUsage = conversation.lastUsage || null;
+    pendingDeleteId = null;
+    liveTrace = [];
+    liveParts = [];
+    liveTraceElement = null;
+    clearStreaming();
+    persistConversations();
+    renderConversationList();
+    renderMessages();
+    updateContextUsage();
+    setStatus('');
+  };
+
+  /**
+   * Attach the UI-level listeners (idempotent).
+   */
+  const attachUiListeners = () => {
+    if (uiListeners.length > 0) return;
+    listen(document, 'pointerdown', handleDocumentPointerDown);
+    listen(window, 'resize', handleWindowResize);
+    listen(window, 'storage', handleStorageChange);
+    listen(window, 'bottomPanelOpened', updateToggleButtonState);
+    listen(window, 'bottomPanelClosed', updateToggleButtonState);
+    const runtime = vm && vm.runtime;
+    if (!runtimeProjectListenerAttached && runtime && typeof runtime.on === 'function') {
+      runtime.on('PROJECT_LOADED', handleProjectLoaded);
+      runtimeProjectListenerAttached = true;
+    }
+  };
+
+  /**
+   * Detach every listener added by {@link attachUiListeners}.
+   */
+  const detachUiListeners = () => {
+    while (uiListeners.length > 0) {
+      const _uiListeners$pop = uiListeners.pop(),
+        target = _uiListeners$pop.target,
+        type = _uiListeners$pop.type,
+        handler = _uiListeners$pop.handler;
+      try {
+        target.removeEventListener(type, handler);
+      } catch (error) {
+        // The target may already be gone.
+      }
+    }
+    const runtime = vm && vm.runtime;
+    if (runtimeProjectListenerAttached && runtime && typeof runtime.off === 'function') {
+      runtime.off('PROJECT_LOADED', handleProjectLoaded);
+      runtimeProjectListenerAttached = false;
+    }
+    if (conversationLayoutObserver) conversationLayoutObserver.disconnect();
+  };
   buildChatUI();
   _ui_side_bar_side_bar_js__WEBPACK_IMPORTED_MODULE_18__["default"].register(PLUGIN_ID, chatContainer, {
     onActivate: () => {
@@ -14190,6 +16378,7 @@ const createIcon = (iconSource, className) => {
    */
   const handleDisabled = () => {
     tabBarWatcherActive = false;
+    detachUiListeners();
     requestGeneration++;
     if (focusFrame) {
       cancelAnimationFrame(focusFrame);
@@ -14219,18 +16408,15 @@ const createIcon = (iconSource, className) => {
    */
   const handleReenabled = () => {
     tabBarWatcherActive = true;
+    attachUiListeners();
+    if (conversationLayoutObserver && chatContainer) conversationLayoutObserver.observe(chatContainer);
     updatePositionControls();
     updateToggleButtonPlacement();
     if (isVSCodeLayoutEnabled()) watchTabBar().catch(() => {});
   };
   addon.self.addEventListener('disabled', handleDisabled);
   addon.self.addEventListener('reenabled', handleReenabled);
-  window.addEventListener('bottomPanelOpened', updateToggleButtonState);
-  window.addEventListener('bottomPanelClosed', updateToggleButtonState);
-  window.addEventListener('storage', event => {
-    if (event.key !== 'AESettings') return;
-    handleLayoutChange().catch(() => {});
-  });
+  attachUiListeners();
 });
 (Object.getOwnPropertyDescriptor(__WEBPACK_DEFAULT_EXPORT__, "name") || {}).writable || Object.defineProperty(__WEBPACK_DEFAULT_EXPORT__, "name", { value: "default", configurable: true });
 
@@ -17077,14 +19263,6 @@ button:hover .sa-agent-scrathon-icon {
   color: var(--text-primary);
 }
 
-.sa-agent-context-text {
-  flex: 1 1 100%;
-  min-width: 0;
-  line-height: 1.5;
-  overflow-wrap: anywhere;
-  opacity: 0.75;
-}
-
 .sa-agent-compress-button {
   min-height: 20px;
   padding: 0 6px;
@@ -17709,6 +19887,63 @@ button:hover .sa-agent-scrathon-icon {
   color: var(--text-primary);
 }
 
+.sa-agent-all-conversations {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 180px;
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid var(--ui-black-transparent);
+  border-radius: 4px;
+  background: var(--ui-white);
+}
+
+.sa-agent-all-conversation {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: 4px;
+}
+
+.sa-agent-all-conversation-current {
+  background: rgba(76, 151, 255, 0.12);
+}
+
+.sa-agent-all-conversation-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+
+.sa-agent-all-conversation-title {
+  font-size: 12px;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sa-agent-all-conversation-meta {
+  font-size: 10px;
+  color: var(--text-primary);
+  opacity: 0.6;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sa-agent-all-conversation-delete {
+  flex: 0 0 auto;
+}
+
+.sa-agent-all-conversation-icon {
+  width: 12px;
+  height: 12px;
+}
+
 .sa-agent-settings-input {
   box-sizing: border-box;
   width: 100%;
@@ -18082,7 +20317,380 @@ button:hover .sa-agent-scrathon-icon {
 .sa-agent-scrathon-window ::-webkit-scrollbar-thumb:hover {
   background: rgba(128, 128, 128, 0.6);
 }
-`, "",{"version":3,"sources":["webpack://./src/addons/addons/astras-copilot/agent.css"],"names":[],"mappings":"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","sourcesContent":[".sa-agent-container {\n  display: flex;\n  flex-direction: column;\n  width: 100%;\n  height: 100%;\n  min-height: 0;\n  overflow: hidden;\n  color: var(--text-primary);\n  background: var(--ui-white);\n  box-sizing: border-box;\n}\n\n.addons-side-bar .sa-agent-container {\n  margin: 0;\n}\n\n.addons-bottom-panel .sa-agent-container {\n  width: calc(100% + 20px);\n  height: calc(100% + 20px);\n  margin: -10px;\n}\n\n.sa-agent-header {\n  position: relative;\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  flex-shrink: 0;\n  padding: 6px 8px 6px 12px;\n  border-bottom: 1px solid var(--ui-black-transparent);\n  background: var(--ui-white);\n}\n\n.sa-agent-heading {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  min-width: 0;\n  font-size: 13px;\n  font-weight: bold;\n}\n\n.sa-agent-heading-text {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.sa-agent-header-actions {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  flex-shrink: 0;\n}\n\n.sa-agent-session-menu {\n  position: static;\n}\n\n.sa-agent-session-summary {\n  list-style: none;\n  cursor: pointer;\n}\n\n.sa-agent-session-summary .sa-agent-icon {\n  width: 16px;\n  height: 16px;\n}\n\n.sa-agent-session-summary::-webkit-details-marker {\n  display: none;\n}\n\n.sa-agent-session-panel {\n  position: absolute;\n  z-index: 20;\n  top: calc(100% + 6px);\n  right: 8px;\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n  box-sizing: border-box;\n  width: 240px;\n  max-width: calc(100% - 16px);\n  max-height: min(320px, 55vh);\n  overflow: auto;\n  padding: 12px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 8px;\n  background: var(--ui-white);\n  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.15);\n}\n\n.sa-agent-session-permission {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 12px;\n  font-size: 12px;\n  cursor: pointer;\n}\n\n.sa-agent-conversation-toggle {\n  flex-shrink: 0;\n}\n\n.sa-agent-container.sa-agent-wide .sa-agent-conversation-toggle {\n  display: none;\n}\n\n.sa-agent-icon,\n.sa-agent-conversation-toggle-icon,\n.sa-agent-new-chat-button-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\n.sa-agent-icon-button:hover .sa-agent-icon,\n.sa-agent-icon-button:hover .sa-agent-conversation-toggle-icon,\n.sa-agent-icon-button:hover .sa-agent-new-chat-button-icon {\n  filter: none !important;\n}\n\n.sa-agent-content {\n  position: relative;\n  display: flex;\n  flex: 1;\n  min-height: 0;\n  overflow: hidden;\n}\n\n.sa-agent-main {\n  display: flex;\n  flex: 1;\n  flex-direction: column;\n  min-width: 0;\n  min-height: 0;\n}\n\n.sa-agent-conversation-pane {\n  display: none;\n  flex-direction: column;\n  flex-shrink: 0;\n  width: 200px;\n  min-height: 0;\n  border-right: 1px solid var(--ui-black-transparent);\n  background: var(--ui-white);\n}\n\n.sa-agent-container.sa-agent-wide .sa-agent-conversation-pane {\n  display: flex;\n}\n\n.sa-agent-container.sa-agent-narrow.sa-agent-conversation-open .sa-agent-conversation-pane {\n  display: flex;\n  position: absolute;\n  inset: 0;\n  z-index: 10;\n  width: 100%;\n  border-right: 0;\n}\n\n.sa-agent-conversation-pane-header {\n  display: flex;\n  align-items: center;\n  flex-shrink: 0;\n  padding: 8px 10px;\n  border-bottom: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-conversation-pane-title {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  font-size: 11px;\n  font-weight: bold;\n  opacity: 0.65;\n}\n\n.sa-agent-conversation-list {\n  position: relative;\n  flex: 1;\n  min-height: 0;\n  overflow-y: auto;\n  overflow-x: hidden;\n  padding: 6px;\n  display: flex;\n  flex-direction: column;\n  gap: 2px;\n}\n\n.sa-agent-conversation-item {\n  display: flex;\n  align-items: center;\n  gap: 2px;\n  min-width: 0;\n  border-radius: 4px;\n}\n\n.sa-agent-conversation-item:hover {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-conversation-item-active {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-conversation-item-confirming {\n  flex-wrap: wrap;\n}\n\n.sa-agent-delete-confirm {\n  flex: 0 0 100%;\n  box-sizing: border-box;\n  padding: 8px;\n  border-top: 1px solid var(--ui-black-transparent);\n  font-size: 11px;\n  line-height: 1.5;\n  overflow-wrap: anywhere;\n}\n\n.sa-agent-delete-actions {\n  display: flex;\n  justify-content: flex-end;\n  gap: 6px;\n  margin-top: 8px;\n}\n\n.sa-agent-delete-accept {\n  color: #d93025;\n}\n\n.sa-agent-conversation-item-title {\n  flex: 1;\n  min-width: 0;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  padding: 6px 4px 6px 8px;\n  border: 0;\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 12px;\n  text-align: left;\n}\n\n.sa-agent-conversation-item-active .sa-agent-conversation-item-title {\n  font-weight: bold;\n}\n\n.sa-agent-conversation-item-actions {\n  display: flex;\n  align-items: center;\n  flex-shrink: 0;\n  opacity: 0.65;\n}\n\n.sa-agent-conversation-item:hover .sa-agent-conversation-item-actions,\n.sa-agent-conversation-item:focus-within .sa-agent-conversation-item-actions {\n  opacity: 1;\n}\n\n.sa-agent-conversation-action {\n  box-sizing: border-box;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 22px;\n  height: 22px;\n  padding: 0;\n  border: 0;\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 12px;\n  line-height: 1;\n}\n\n.sa-agent-conversation-action:hover {\n  background: var(--ui-black-transparent);\n}\n\n.sa-agent-conversation-action-icon {\n  width: 14px;\n  height: 14px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\n.sa-agent-conversation-action:hover .sa-agent-conversation-action-icon {\n  filter: none !important;\n}\n\n.sa-agent-conversation-rename {\n  box-sizing: border-box;\n  flex: 1;\n  min-width: 0;\n  height: 24px;\n  margin: 2px 0;\n  padding: 0 6px;\n  border: 1px solid var(--looks-secondary);\n  border-radius: 4px;\n  outline: none;\n  color: var(--text-primary);\n  background: var(--ui-white);\n  font-family: inherit;\n  font-size: 12px;\n}\n\n.sa-agent-icon-button {\n  box-sizing: border-box;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 24px;\n  height: 24px;\n  padding: 0;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 14px;\n  line-height: 1;\n  transition: none;\n}\n\n.sa-agent-icon-button:hover:not(:disabled) {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-icon-button:disabled {\n  opacity: 0.35;\n  cursor: not-allowed;\n}\n\n.sa-agent-settings-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\nbutton:hover .sa-agent-settings-icon {\n  filter: none !important;\n}\n\n.sa-agent-scrathon-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\nbutton:hover .sa-agent-scrathon-icon {\n  filter: none !important;\n}\n\n.sa-agent-position-switch {\n  position: relative;\n  display: flex;\n  align-items: center;\n}\n\n.sa-agent-rotate-button {\n  box-sizing: border-box;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 24px;\n  height: 24px;\n  min-width: 24px;\n  padding: 0;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 12px;\n  line-height: 1;\n  transition: none;\n}\n\n.sa-agent-rotate-button:hover {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-rotate-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\n.sa-agent-rotate-button:hover .sa-agent-rotate-icon {\n  filter: none !important;\n}\n\n.sa-agent-position-popup {\n  position: absolute;\n  top: 100%;\n  right: 0;\n  z-index: 20;\n  display: none;\n  flex-direction: column;\n  gap: 2px;\n  min-width: 132px;\n  margin-top: 4px;\n  padding: 4px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 6px;\n  background: var(--ui-white);\n  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);\n}\n\n.sa-agent-popup-button {\n  box-sizing: border-box;\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  width: 100%;\n  padding: 6px 10px;\n  border: 0;\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 12px;\n  text-align: left;\n  transition: none;\n}\n\n.sa-agent-popup-button:hover:not(:disabled) {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-popup-button:disabled {\n  opacity: 0.35;\n  cursor: not-allowed;\n}\n\n.sa-agent-popup-button.sa-agent-position-active {\n  color: var(--looks-secondary);\n  background: var(--ui-primary-transparent);\n  font-weight: bold;\n}\n\n.sa-agent-popup-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\n.sa-agent-popup-button:hover .sa-agent-popup-icon,\n.sa-agent-popup-button.sa-agent-position-active .sa-agent-popup-icon {\n  filter: none !important;\n}\n\n.sa-agent-messages {\n  flex: 1;\n  min-height: 0;\n  overflow-y: auto;\n  overflow-x: hidden;\n  padding: 12px;\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n}\n\n.addons-bottom-panel .sa-agent-messages,\n.addons-bottom-panel .sa-agent-composer {\n  box-sizing: border-box;\n  width: 100%;\n  max-width: 960px;\n  align-self: center;\n}\n\n.sa-agent-welcome {\n  margin: auto;\n  padding: 16px;\n  max-width: 420px;\n  text-align: center;\n  color: var(--text-primary);\n}\n\n.sa-agent-welcome-title {\n  margin-bottom: 8px;\n  font-size: 16px;\n  font-weight: bold;\n}\n\n.sa-agent-welcome-text {\n  font-size: 12px;\n  line-height: 1.5;\n  opacity: 0.8;\n}\n\n.sa-agent-message {\n  display: flex;\n  flex-direction: column;\n  max-width: 100%;\n  min-width: 0;\n  flex-shrink: 0;\n  gap: 6px;\n}\n\n.sa-agent-message-user {\n  align-items: flex-end;\n}\n\n.sa-agent-message-assistant {\n  align-items: flex-start;\n}\n\n.sa-agent-message-role {\n  margin: 0 4px 4px;\n  font-size: 10px;\n  font-weight: bold;\n  opacity: 0.65;\n}\n\n.sa-agent-bubble {\n  box-sizing: border-box;\n  min-width: 0;\n  max-width: 92%;\n  padding: 8px 10px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 8px;\n  font-size: 12px;\n  line-height: 1.5;\n  overflow-wrap: anywhere;\n}\n\n.sa-agent-message-user .sa-agent-bubble {\n  color: #ffffff;\n  background: var(--looks-secondary);\n  border-color: transparent;\n  border-bottom-right-radius: 2px;\n}\n\n.sa-agent-user-actions {\n  display: flex;\n  align-items: center;\n  gap: 3px;\n  margin-top: 3px;\n  opacity: 0.5;\n  transition: opacity 0.15s ease;\n}\n\n.sa-agent-message-user:hover .sa-agent-user-actions,\n.sa-agent-user-actions:focus-within {\n  opacity: 1;\n}\n\n.sa-agent-user-action-btn {\n  box-sizing: border-box;\n  display: inline-flex;\n  align-items: center;\n  gap: 3px;\n  height: 20px;\n  padding: 0 5px;\n  border: 1px solid transparent;\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 11px;\n  line-height: 1;\n  white-space: nowrap;\n  user-select: none;\n  transition: all 0.15s ease;\n}\n\n.sa-agent-user-action-btn:hover:not(:disabled) {\n  background: var(--ui-primary-transparent);\n  border-color: var(--ui-black-transparent);\n}\n\n.sa-agent-user-action-btn:active:not(:disabled) {\n  transform: scale(0.96);\n}\n\n.sa-agent-user-action-btn:disabled {\n  opacity: 0.4;\n  cursor: not-allowed;\n}\n\n.sa-agent-user-action-icon {\n  width: 12px;\n  height: 12px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.15s ease;\n}\n\n.sa-agent-user-action-btn:hover:not(:disabled) .sa-agent-user-action-icon {\n  filter: none !important;\n}\n\n.sa-agent-message-assistant .sa-agent-bubble {\n  color: var(--text-primary);\n  background: var(--ui-primary-transparent);\n  border-bottom-left-radius: 2px;\n}\n\n.sa-agent-text {\n  white-space: pre-wrap;\n}\n\n.sa-agent-streaming-bubble {\n  white-space: normal;\n}\n\n.sa-agent-streaming-bubble::after {\n  content: none;\n}\n\n.sa-agent-streaming-bubble .sa-agent-md > :last-child::after {\n  content: '▍';\n  margin-left: 1px;\n  opacity: 0.6;\n  animation: sa-agent-blink 1s steps(2, start) infinite;\n}\n\n@keyframes sa-agent-blink {\n  to {\n    visibility: hidden;\n  }\n}\n\n.sa-agent-md {\n  font-size: 12px;\n  line-height: 1.5;\n  white-space: normal;\n}\n\n.sa-agent-md > :first-child {\n  margin-top: 0;\n}\n\n.sa-agent-md > :last-child {\n  margin-bottom: 0;\n}\n\n.sa-agent-md p {\n  margin: 0 0 8px;\n  font-size: 12px;\n  line-height: 1.5;\n}\n\n.sa-agent-md h1,\n.sa-agent-md h2,\n.sa-agent-md h3,\n.sa-agent-md h4,\n.sa-agent-md h5,\n.sa-agent-md h6 {\n  margin: 12px 0 6px;\n  font-weight: bold;\n  line-height: 1.25;\n}\n\n.sa-agent-md h1 {\n  font-size: 16px;\n}\n\n.sa-agent-md h2 {\n  font-size: 15px;\n}\n\n.sa-agent-md h3 {\n  font-size: 14px;\n}\n\n.sa-agent-md h4 {\n  font-size: 13px;\n}\n\n.sa-agent-md h5,\n.sa-agent-md h6 {\n  font-size: 12px;\n}\n\n.sa-agent-md ul,\n.sa-agent-md ol {\n  margin: 4px 0 8px;\n  padding-left: 20px;\n  font-size: 12px;\n  line-height: 1.5;\n}\n\n.sa-agent-md li {\n  margin: 3px 0;\n  font-size: 12px;\n  line-height: 1.5;\n}\n\n.sa-agent-md blockquote {\n  margin: 6px 0;\n  padding: 2px 8px;\n  border-left: 3px solid var(--ui-black-transparent);\n  font-size: 12px;\n  line-height: 1.5;\n  opacity: 0.85;\n}\n\n.sa-agent-md a {\n  color: var(--looks-secondary);\n  text-decoration: underline;\n}\n\n.sa-agent-md code {\n  padding: 1px 4px;\n  border-radius: 3px;\n  background: rgba(0, 0, 0, 0.08);\n  font-family: 'Courier New', monospace;\n  font-size: 11px;\n  line-height: 1.4;\n}\n\n.sa-agent-md pre code {\n  padding: 0;\n  background: transparent;\n  font-size: inherit;\n}\n\n.sa-agent-message-user .sa-agent-md code {\n  background: rgba(0, 0, 0, 0.18);\n}\n\n.sa-agent-message-user .sa-agent-md a {\n  color: #ffffff;\n}\n\n.sa-agent-md-rule {\n  margin: 8px 0;\n  border: 0;\n  border-top: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-code {\n  max-width: 100%;\n  margin: 6px 0;\n  padding: 8px;\n  overflow-x: auto;\n  border-radius: 4px;\n  background: rgba(0, 0, 0, 0.08);\n  font-family: 'Courier New', monospace;\n  font-size: 11px;\n  line-height: 1.5;\n  white-space: pre;\n}\n\n.sa-agent-message-user .sa-agent-code {\n  background: rgba(0, 0, 0, 0.16);\n}\n\n.sa-agent-trace {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  width: 92%;\n  max-width: 640px;\n  min-width: 0;\n  margin: 2px 0 8px;\n  font-size: 11px;\n  line-height: 1.4;\n}\n\n.sa-agent-tool-stack {\n  min-width: 0;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 7px;\n  background: var(--ui-white);\n}\n\n.sa-agent-tool-stack-multiple:not([open]) {\n  margin-bottom: 6px;\n  box-shadow:\n    0 3px 0 -1px var(--ui-white),\n    0 3px 0 var(--ui-black-transparent),\n    0 6px 0 -1px var(--ui-white),\n    0 6px 0 var(--ui-black-transparent);\n}\n\n.sa-agent-tool-stack-summary {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  padding: 7px 9px;\n  cursor: pointer;\n  list-style: none;\n}\n\n.sa-agent-tool-stack-summary::-webkit-details-marker {\n  display: none;\n}\n\n.sa-agent-tool-stack-summary::before {\n  content: '▸';\n  flex-shrink: 0;\n}\n\n.sa-agent-tool-stack[open] > .sa-agent-tool-stack-summary::before {\n  content: '▾';\n}\n\n.sa-agent-tool-stack-summary > span:first-of-type {\n  flex-shrink: 0;\n}\n\n.sa-agent-tool-stack-state {\n  min-width: 0;\n  margin-left: auto;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  opacity: 0.65;\n}\n\n.sa-agent-tool-stack-body {\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n  padding: 0 6px 6px;\n}\n\n.sa-agent-reasoning {\n  box-sizing: border-box;\n  width: 92%;\n  min-width: 0;\n  border-left: 2px solid var(--ui-black-transparent);\n  padding-left: 10px;\n  font-size: 11px;\n  line-height: 1.5;\n}\n\n.sa-agent-reasoning > summary {\n  padding: 4px 0;\n  cursor: pointer;\n  opacity: 0.75;\n}\n\n.sa-agent-reasoning-body {\n  max-height: 280px;\n  overflow: auto;\n  padding: 6px 0;\n  overflow-wrap: anywhere;\n  opacity: 0.85;\n}\n\n.sa-agent-tool-row {\n  overflow: hidden;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 6px;\n  background: rgba(0, 0, 0, 0.03);\n}\n\n.sa-agent-tool {\n  display: block;\n}\n\n.sa-agent-tool-summary {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  padding: 5px 8px;\n  cursor: pointer;\n  list-style: none;\n}\n\n.sa-agent-tool-summary::-webkit-details-marker {\n  display: none;\n}\n\n.sa-agent-tool-summary::marker {\n  content: '';\n}\n\n.sa-agent-tool-name {\n  min-width: 0;\n  overflow: hidden;\n  font-weight: bold;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.sa-agent-tool-status {\n  flex-shrink: 0;\n  opacity: 0.7;\n}\n\n.sa-agent-tool-expand,\n.sa-agent-tool-collapse {\n  flex-shrink: 0;\n  margin-left: auto;\n  opacity: 0.55;\n}\n\n.sa-agent-tool-collapse {\n  display: none;\n}\n\n.sa-agent-tool[open] .sa-agent-tool-expand {\n  display: none;\n}\n\n.sa-agent-tool[open] .sa-agent-tool-collapse {\n  display: inline;\n}\n\n.sa-agent-tool-body {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  padding: 6px 8px 8px;\n  border-top: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-tool-line {\n  overflow-wrap: anywhere;\n}\n\n.sa-agent-tool-line-label {\n  margin-right: 4px;\n  font-weight: bold;\n  opacity: 0.6;\n}\n\n.sa-agent-tool-approval {\n  display: flex;\n  flex-direction: column;\n  align-items: stretch;\n  gap: 6px;\n  padding: 6px 8px;\n  border-top: 1px solid var(--ui-black-transparent);\n  background: rgba(0, 0, 0, 0.04);\n}\n\n.sa-agent-tool-approval-controls {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 6px;\n}\n\n.sa-agent-tool-approval-hint {\n  flex: 1 1 140px;\n  min-width: 0;\n  opacity: 0.75;\n}\n\n.sa-agent-tool-approval-button {\n  flex-shrink: 0;\n  padding: 3px 8px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  background: var(--ui-white);\n  color: var(--text-primary);\n  font-size: 11px;\n  cursor: pointer;\n}\n\n.sa-agent-tool-approval-button:hover {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-tool-allow {\n  border-color: var(--looks-secondary);\n  background: var(--looks-secondary);\n  color: #ffffff;\n}\n\n.sa-agent-tool-allow:hover {\n  background: var(--looks-secondary);\n  opacity: 0.9;\n}\n\n.sa-agent-tool-allow-all {\n  border-style: dashed;\n}\n\n/* Standalone Code Edit & Side-by-Side Split Diff */\n.sa-agent-code-edit {\n  display: flex;\n  flex-direction: column;\n  width: 100%;\n  box-sizing: border-box;\n  margin: 6px 0 10px 0;\n  border: none;\n  background: transparent;\n  font-family: Consolas, Monaco, 'Courier New', monospace;\n  font-size: 11px;\n}\n\n.sa-agent-code-edit-header {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  padding: 4px 0 6px 0;\n  font-size: 11px;\n  font-weight: 700;\n  color: var(--text-primary);\n  font-family: Consolas, Monaco, 'Courier New', monospace;\n  user-select: none;\n}\n\n.sa-agent-code-edit-title {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n}\n\n.sa-agent-code-edit-label {\n  color: var(--text-primary);\n  letter-spacing: 0.5px;\n}\n\n.sa-agent-code-edit-arrow {\n  color: var(--looks-secondary, #4c97ff);\n  font-weight: bold;\n}\n\n.sa-agent-code-edit-target {\n  color: var(--looks-secondary, #4c97ff);\n}\n\n.sa-agent-code-edit-meta {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n}\n\n.sa-agent-code-edit-stats {\n  display: flex;\n  gap: 6px;\n  font-weight: bold;\n  font-size: 11px;\n}\n\n.sa-agent-code-edit-status {\n  display: inline-block;\n  padding: 1px 6px;\n  border-radius: 4px;\n  font-size: 10px;\n  font-weight: bold;\n  text-transform: capitalize;\n}\n\n.sa-agent-code-edit-status.sa-agent-status-ok {\n  background: rgba(46, 160, 67, 0.15);\n  color: #2e9e4f;\n}\n\n.sa-agent-code-edit-status.sa-agent-status-awaiting {\n  background: rgba(217, 119, 6, 0.15);\n  color: #d97706;\n}\n\n.sa-agent-code-edit-status.sa-agent-status-denied,\n.sa-agent-code-edit-status.sa-agent-status-error {\n  background: rgba(207, 34, 46, 0.15);\n  color: #cf222e;\n}\n\n.sa-agent-code-edit-content {\n  width: 100%;\n  max-height: 420px;\n  overflow-y: auto;\n  overflow-x: hidden;\n  border-radius: 4px;\n  background: transparent;\n}\n\n.sa-agent-split-table {\n  display: flex;\n  flex-direction: column;\n  width: 100%;\n  min-width: 100%;\n}\n\n.sa-agent-split-row {\n  display: flex;\n  align-items: stretch;\n  width: 100%;\n  min-height: 20px;\n  line-height: 20px;\n  font-family: Consolas, Monaco, 'Courier New', monospace;\n  font-size: 11px;\n  border-radius: 2px;\n}\n\n.sa-agent-split-row:hover {\n  background-color: rgba(0, 0, 0, 0.03);\n}\n\n.sa-agent-split-left {\n  flex: 1;\n  min-width: 0;\n  box-sizing: border-box;\n  display: flex;\n  align-items: flex-start;\n  padding: 0 4px 0 0;\n  border-radius: 2px 0 0 2px;\n}\n\n.sa-agent-split-divider {\n  width: 16px;\n  min-width: 16px;\n  flex-shrink: 0;\n  text-align: center;\n  user-select: none;\n  color: var(--text-primary);\n  opacity: 0.35;\n  font-weight: 300;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n}\n\n.sa-agent-split-right {\n  flex: 1;\n  min-width: 0;\n  box-sizing: border-box;\n  display: flex;\n  align-items: flex-start;\n  padding: 0 0 0 4px;\n  border-radius: 0 2px 2px 0;\n}\n\n.sa-agent-split-mark {\n  width: 14px;\n  min-width: 14px;\n  flex-shrink: 0;\n  text-align: center;\n  user-select: none;\n  font-weight: bold;\n}\n\n.sa-agent-split-mark.is-add {\n  color: #2e9e4f;\n}\n\n.sa-agent-split-mark.is-mod {\n  color: #0969da;\n}\n\n.sa-agent-split-mark.is-del {\n  color: #cf222e;\n}\n\n.sa-agent-split-lineno {\n  width: 26px;\n  min-width: 26px;\n  flex-shrink: 0;\n  text-align: right;\n  padding-right: 6px;\n  user-select: none;\n  color: var(--text-primary);\n  opacity: 0.4;\n  font-size: 10px;\n}\n\n/* Wrap long lines inside each column so the center divider, row backgrounds\n   and line numbers stay aligned even in a narrow chat panel. */\n.sa-agent-split-text {\n  flex: 1;\n  min-width: 0;\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n  tab-size: 4;\n  color: var(--text-primary);\n}\n\n.sa-agent-split-left.is-del {\n  background-color: rgba(248, 81, 73, 0.15);\n}\n\n.sa-agent-split-left.is-del .sa-agent-split-lineno {\n  color: #cf222e;\n  opacity: 0.8;\n}\n\n.sa-agent-split-right.is-add {\n  background-color: rgba(46, 160, 67, 0.15);\n}\n\n.sa-agent-split-right.is-mod {\n  background-color: rgba(9, 105, 218, 0.12);\n}\n\n.sa-agent-split-hunk-header {\n  padding: 2px 4px;\n  color: var(--text-primary);\n  opacity: 0.55;\n  font-size: 10px;\n  user-select: none;\n  margin: 2px 0;\n}\n\n.sa-agent-code-edit-script-title {\n  padding: 4px 0 2px 0;\n  font-weight: 600;\n  font-size: 10px;\n  color: var(--text-primary);\n  opacity: 0.75;\n}\n\n.sa-agent-code-edit-approval {\n  margin-top: 6px;\n  padding: 6px 0;\n}\n\n.sa-agent-code-edit-empty {\n  padding: 6px 0;\n  opacity: 0.5;\n  font-style: italic;\n  font-size: 11px;\n}\n\n.sa-agent-code-edit-error {\n  margin-top: 4px;\n  padding: 4px 6px;\n  border-radius: 4px;\n  background: rgba(207, 34, 46, 0.1);\n  color: #cf222e;\n  font-size: 11px;\n}\n\n/* Diff Review Card */\n.sa-agent-diff-card {\n  display: flex;\n  flex-direction: column;\n  width: 100%;\n  box-sizing: border-box;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 6px;\n  overflow: hidden;\n  background: var(--ui-white);\n  font-family: Consolas, Monaco, 'Courier New', monospace;\n  font-size: 11px;\n}\n\n.sa-agent-diff-header {\n  display: flex;\n  flex-wrap: wrap;\n  justify-content: space-between;\n  align-items: center;\n  gap: 4px;\n  padding: 4px 8px;\n  background: rgba(0, 0, 0, 0.04);\n  border-bottom: 1px solid var(--ui-black-transparent);\n  font-size: 11px;\n  font-weight: 600;\n}\n\n.sa-agent-diff-title {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n}\n\n.sa-agent-diff-target-badge {\n  display: inline-block;\n  padding: 1px 6px;\n  border-radius: 4px;\n  background: var(--ui-primary-transparent);\n  color: var(--looks-secondary);\n  font-size: 10px;\n  font-weight: bold;\n}\n\n.sa-agent-diff-header-text {\n  color: var(--text-primary);\n}\n\n.sa-agent-diff-stats {\n  display: flex;\n  gap: 6px;\n  font-weight: bold;\n  font-size: 11px;\n}\n\n.sa-agent-diff-stat-add {\n  color: #2e9e4f;\n}\n\n.sa-agent-diff-stat-del {\n  color: #cf222e;\n}\n\n.sa-agent-diff-view-toggle {\n  display: inline-flex;\n  overflow: hidden;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n}\n\n.sa-agent-diff-view-button {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 24px;\n  height: 22px;\n  padding: 0;\n  border: 0;\n  border-right: 1px solid var(--ui-black-transparent);\n  color: var(--text-primary);\n  background: transparent;\n  opacity: 0.55;\n  cursor: pointer;\n}\n\n.sa-agent-diff-view-icon {\n  width: 14px;\n  height: 14px;\n  filter: none;\n}\n\n.sa-agent-diff-view-button:last-child {\n  border-right: 0;\n}\n\n.sa-agent-diff-view-button:hover {\n  background: var(--ui-primary-transparent);\n  opacity: 0.85;\n}\n\n.sa-agent-diff-view-button.is-active {\n  color: var(--looks-secondary);\n  background: var(--ui-primary-transparent);\n  opacity: 1;\n}\n\n.sa-agent-blocks-view {\n  display: none;\n  box-sizing: border-box;\n  max-height: 460px;\n  padding: 8px;\n  overflow: auto;\n  background: var(--ui-white);\n}\n\n.sa-agent-blocks-grid {\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n}\n\n.sa-agent-blocks-section {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  min-width: 0;\n}\n\n.sa-agent-blocks-label {\n  font-size: 10px;\n  font-weight: bold;\n  opacity: 0.8;\n}\n\n.sa-agent-blocks-section.is-before .sa-agent-blocks-label {\n  color: #cf222e;\n}\n\n.sa-agent-blocks-section.is-after .sa-agent-blocks-label {\n  color: #2e9e4f;\n}\n\n.sa-agent-blocks-svg {\n  max-width: 100%;\n  height: auto;\n}\n\n.sa-agent-blocks-empty,\n.sa-agent-blocks-error {\n  font-size: 11px;\n  line-height: 1.4;\n  opacity: 0.75;\n}\n\n.sa-agent-blocks-error {\n  color: #cf222e;\n  overflow-wrap: anywhere;\n}\n\n.sa-agent-blocks-fallback {\n  max-height: 220px;\n  margin: 4px 0 0;\n  padding: 8px;\n  overflow: auto;\n  border-radius: 4px;\n  background: rgba(0, 0, 0, 0.08);\n  font-family: 'Courier New', monospace;\n  font-size: 11px;\n  white-space: pre;\n}\n\n.sa-agent-diff-body {\n  max-height: 220px;\n  overflow-y: auto;\n  overflow-x: auto;\n  background: var(--ui-white);\n}\n\n.sa-agent-diff-script {\n  border-bottom: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-diff-script:last-child {\n  border-bottom: none;\n}\n\n.sa-agent-diff-script-header {\n  display: flex;\n  justify-content: space-between;\n  align-items: center;\n  padding: 3px 8px;\n  background: rgba(0, 0, 0, 0.02);\n  border-bottom: 1px solid rgba(0, 0, 0, 0.03);\n  font-weight: 600;\n  font-size: 11px;\n  color: var(--text-primary);\n}\n\n.sa-agent-diff-script-badge {\n  font-size: 9px;\n  padding: 1px 4px;\n  border-radius: 3px;\n  font-weight: bold;\n}\n\n.sa-agent-diff-script-badge.is-new {\n  background: rgba(46, 160, 67, 0.18);\n  color: #2e9e4f;\n}\n\n.sa-agent-diff-script-badge.is-delete {\n  background: rgba(207, 34, 46, 0.18);\n  color: #cf222e;\n}\n\n.sa-agent-diff-script-badge.is-modified {\n  background: rgba(9, 105, 218, 0.18);\n  color: #0969da;\n}\n\n.sa-agent-diff-lines {\n  display: flex;\n  flex-direction: column;\n}\n\n.sa-agent-diff-hunk-header {\n  padding: 2px 8px;\n  background: rgba(9, 105, 218, 0.08);\n  color: var(--text-primary);\n  opacity: 0.65;\n  font-size: 10px;\n  border-top: 1px solid rgba(0, 0, 0, 0.04);\n  border-bottom: 1px solid rgba(0, 0, 0, 0.04);\n}\n\n.sa-agent-diff-line {\n  display: flex;\n  align-items: baseline;\n  min-height: 18px;\n  line-height: 18px;\n  white-space: pre;\n}\n\n.sa-agent-diff-line-add {\n  background-color: rgba(46, 160, 67, 0.15);\n}\n\n.sa-agent-diff-line-del {\n  background-color: rgba(248, 81, 73, 0.15);\n}\n\n.sa-agent-diff-line-same {\n  background-color: transparent;\n  opacity: 0.85;\n}\n\n.sa-agent-diff-lineno {\n  width: 26px;\n  min-width: 26px;\n  text-align: right;\n  padding-right: 6px;\n  user-select: none;\n  color: var(--text-primary);\n  opacity: 0.35;\n  font-size: 10px;\n}\n\n.sa-agent-diff-prefix {\n  width: 14px;\n  min-width: 14px;\n  text-align: center;\n  user-select: none;\n  font-weight: bold;\n}\n\n.sa-agent-diff-line-add .sa-agent-diff-prefix {\n  color: #2e9e4f;\n}\n\n.sa-agent-diff-line-del .sa-agent-diff-prefix {\n  color: #cf222e;\n}\n\n.sa-agent-diff-text {\n  flex: 1;\n  padding-right: 8px;\n  tab-size: 4;\n  color: var(--text-primary);\n}\n\n.sa-agent-diff-empty {\n  padding: 8px;\n  text-align: center;\n  opacity: 0.6;\n  font-style: italic;\n  color: var(--text-primary);\n}\n\n.sa-agent-trace-dot {\n  width: 6px;\n  height: 6px;\n  flex-shrink: 0;\n  border-radius: 50%;\n  background: var(--ui-black-transparent);\n}\n\n.sa-agent-trace-ok .sa-agent-trace-dot {\n  background: #2e9e4f;\n}\n\n.sa-agent-trace-error .sa-agent-trace-dot,\n.sa-agent-trace-denied .sa-agent-trace-dot {\n  background: #d93025;\n}\n\n.sa-agent-trace-pending .sa-agent-trace-dot,\n.sa-agent-trace-awaiting .sa-agent-trace-dot {\n  background: var(--looks-secondary);\n  animation: sa-agent-pulse 1s ease-in-out infinite;\n}\n\n.sa-agent-tool-write {\n  border-left: 2px solid var(--looks-secondary);\n}\n\n.sa-agent-session-write span {\n  font-weight: bold;\n}\n\n@keyframes sa-agent-pulse {\n  0%,\n  100% {\n    opacity: 0.25;\n  }\n  50% {\n    opacity: 1;\n  }\n}\n\n.sa-agent-trace-pre {\n  max-height: 160px;\n  margin: 4px 0 0;\n  padding: 6px;\n  overflow: auto;\n  border-radius: 4px;\n  background: rgba(0, 0, 0, 0.06);\n  font-family: 'Courier New', monospace;\n  font-size: 10px;\n  line-height: 1.4;\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n}\n\n.sa-agent-status {\n  flex-shrink: 0;\n  font-size: 11px;\n  line-height: 1.4;\n  color: var(--text-primary);\n  opacity: 0.75;\n  overflow-wrap: anywhere;\n}\n\n.sa-agent-status.sa-agent-status-error {\n  color: #d93025;\n  opacity: 1;\n}\n\n.sa-agent-context-bar {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  flex-shrink: 0;\n  flex-wrap: wrap;\n  font-size: 10px;\n  color: var(--text-primary);\n}\n\n.sa-agent-context-text {\n  flex: 1 1 100%;\n  min-width: 0;\n  line-height: 1.5;\n  overflow-wrap: anywhere;\n  opacity: 0.75;\n}\n\n.sa-agent-compress-button {\n  min-height: 20px;\n  padding: 0 6px;\n  font-size: 10px;\n  flex-shrink: 0;\n}\n\n.sa-agent-composer {\n  flex-shrink: 0;\n  padding: 8px 10px 10px;\n  border-top: 1px solid var(--ui-black-transparent);\n  background: var(--ui-white);\n}\n\n.sa-agent-composer-card {\n  display: flex;\n  flex-direction: column;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 6px;\n  background: var(--ui-white);\n  padding: 5px 6px 4px;\n  box-sizing: border-box;\n  transition:\n    border-color 0.15s ease,\n    box-shadow 0.15s ease;\n}\n\n.sa-agent-composer-card:focus-within {\n  border-color: var(--looks-secondary);\n  box-shadow: 0 0 0 1px var(--looks-secondary);\n}\n\n.sa-agent-input {\n  width: 100%;\n  min-width: 0;\n  height: 20px;\n  min-height: 20px;\n  max-height: 160px;\n  padding: 0 4px;\n  overflow-y: hidden;\n  resize: none;\n  border: 0;\n  outline: none;\n  color: var(--text-primary);\n  background: transparent;\n  box-sizing: border-box;\n  font-family: inherit;\n  font-size: 12px;\n  line-height: 20px;\n  vertical-align: middle;\n}\n\n.sa-agent-input::placeholder {\n  color: var(--text-primary);\n  opacity: 0.45;\n  line-height: 20px;\n}\n\n.sa-agent-composer-toolbar {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding-top: 4px;\n  margin-top: 4px;\n  border-top: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-composer-toolbar-left {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  min-width: 0;\n  flex: 1;\n}\n\n.sa-agent-composer-toolbar-right {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  flex-shrink: 0;\n}\n\n.sa-agent-mode-button {\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  height: 24px;\n  padding: 0 7px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 11px;\n  font-weight: 500;\n  white-space: nowrap;\n  user-select: none;\n  transition: all 0.15s ease;\n}\n\n.sa-agent-mode-icon {\n  width: 13px;\n  height: 13px;\n  flex-shrink: 0;\n  transition: filter 0.15s ease;\n}\n\n.sa-agent-mode-button:hover {\n  background: var(--ui-primary-transparent);\n  border-color: var(--looks-secondary);\n}\n\n.sa-agent-mode-button:active {\n  transform: scale(0.96);\n}\n\n.sa-agent-mode-button.sa-agent-mode-build {\n  color: #ffffff;\n  border-color: var(--looks-secondary);\n  background: var(--looks-secondary);\n  font-weight: 600;\n}\n\n.sa-agent-mode-button.sa-agent-mode-build .sa-agent-mode-icon {\n  filter: brightness(0) invert(1) !important;\n}\n\n.sa-agent-mode-button.sa-agent-mode-build:hover {\n  filter: brightness(1.08);\n}\n\n.sa-agent-mode-button.sa-agent-mode-plan {\n  color: var(--text-primary);\n  opacity: 0.85;\n}\n\n.sa-agent-mode-button.sa-agent-mode-plan .sa-agent-mode-icon {\n  filter: grayscale(100%);\n}\n\n.sa-agent-mode-button.sa-agent-mode-plan:hover .sa-agent-mode-icon {\n  filter: none !important;\n}\n\n.sa-agent-model-select-wrapper {\n  position: relative;\n  display: inline-flex;\n  align-items: center;\n  flex: 0 1 auto;\n  min-width: 0;\n  max-width: none;\n}\n\n.sa-agent-model-select {\n  height: 24px;\n  width: auto;\n  min-width: 0;\n  max-width: none;\n  padding: 0 18px 0 7px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  outline: none;\n  color: var(--text-primary);\n  background-color: var(--ui-white);\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 11px;\n  font-weight: 500;\n  white-space: nowrap;\n  appearance: none;\n  -webkit-appearance: none;\n  transition:\n    border-color 0.15s ease,\n    background-color 0.15s ease;\n}\n\n.sa-agent-model-select:hover {\n  border-color: var(--looks-secondary);\n  background-color: var(--ui-primary-transparent);\n}\n\n.sa-agent-model-select:focus {\n  border-color: var(--looks-secondary);\n  box-shadow: 0 0 0 1px var(--looks-secondary);\n}\n\n/* 显式定义下拉展开选项的文字颜色与背景，杜绝因系统深浅色差异导致白底浅灰字或可读性差的问题 */\n.sa-agent-model-select option {\n  color: var(--text-primary) !important;\n  background-color: var(--ui-white) !important;\n  font-size: 12px;\n  font-weight: normal;\n  padding: 4px 8px;\n}\n\n.sa-agent-model-select option:checked {\n  color: var(--looks-secondary) !important;\n  background-color: var(--ui-primary-transparent) !important;\n  font-weight: 600;\n}\n\n.sa-agent-model-select-wrapper::after {\n  content: '';\n  position: absolute;\n  right: 6px;\n  pointer-events: none;\n  width: 0;\n  height: 0;\n  border-left: 3.5px solid transparent;\n  border-right: 3.5px solid transparent;\n  border-top: 4px solid var(--text-primary);\n  opacity: 0.6;\n  transition: opacity 0.15s ease;\n}\n\n.sa-agent-model-select-wrapper:hover::after {\n  opacity: 0.9;\n}\n\n.sa-agent-button {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: 4px;\n  height: 24px;\n  min-height: 24px;\n  padding: 0 10px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 12px;\n  font-weight: 600;\n  white-space: nowrap;\n  transition:\n    opacity 0.15s ease,\n    background 0.15s ease,\n    transform 0.1s ease;\n}\n\n.sa-agent-button:disabled {\n  opacity: 0.45;\n  cursor: not-allowed;\n}\n\n.sa-agent-button:active:not(:disabled) {\n  transform: scale(0.96);\n}\n\n.sa-agent-button-primary {\n  color: #ffffff;\n  background: var(--looks-secondary);\n  border-color: transparent;\n}\n\n.sa-agent-button-primary:hover:not(:disabled) {\n  filter: brightness(1.08);\n  opacity: 0.95;\n}\n\n.sa-agent-button-secondary {\n  color: var(--text-primary);\n  background: transparent;\n}\n\n.sa-agent-button-secondary:hover:not(:disabled) {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-stop-button {\n  color: #d93025;\n  border-color: rgba(217, 48, 37, 0.3);\n}\n\n.sa-agent-stop-button:hover:not(:disabled) {\n  background: rgba(217, 48, 37, 0.08);\n}\n\n.sa-agent-message-meta {\n  display: flex;\n  align-items: center;\n  gap: 5px;\n  margin-top: 4px;\n  font-size: 10px;\n  color: var(--text-primary);\n  opacity: 0.65;\n}\n\n.sa-agent-meta-badge {\n  display: inline-flex;\n  align-items: center;\n  gap: 3px;\n  padding: 1px 5px;\n  border-radius: 3px;\n  background: var(--ui-black-transparent);\n  font-size: 10px;\n  line-height: 1.3;\n}\n\n.sa-agent-meta-icon {\n  width: 11px;\n  height: 11px;\n  flex-shrink: 0;\n}\n\n.sa-agent-meta-mode-build {\n  color: var(--looks-secondary);\n  background: var(--ui-primary-transparent);\n  font-weight: 600;\n}\n\n.sa-agent-meta-mode-build .sa-agent-meta-icon {\n  filter: none !important;\n}\n\n.sa-agent-meta-mode-plan {\n  color: var(--text-primary);\n  background: var(--ui-black-transparent);\n}\n\n.sa-agent-meta-mode-plan .sa-agent-meta-icon {\n  filter: grayscale(100%);\n}\n\n.addons-side-bar .sa-agent-header {\n  padding: 6px 8px;\n}\n\n.addons-side-bar .sa-agent-heading {\n  font-size: 12px;\n}\n\n.addons-side-bar .sa-agent-messages {\n  padding: 8px;\n}\n\n.addons-side-bar .sa-agent-composer {\n  padding: 6px 6px 8px;\n}\n\n.addons-side-bar .sa-agent-message-role {\n  display: none;\n}\n\n.addons-side-bar .sa-agent-bubble {\n  max-width: 100%;\n}\n\n.addons-side-bar .sa-agent-button {\n  min-height: 24px;\n  padding: 0 7px;\n}\n\n.addons-side-bar .sa-agent-input {\n  height: 20px;\n  min-height: 20px;\n  max-height: 120px;\n  padding: 0 4px;\n  font-size: 12px;\n  line-height: 20px;\n}\n\n.sa-agent-toggle-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n}\n\n.sa-agent-toggle-label {\n  font-size: 12px;\n  color: var(--text-primary-transparent);\n}\n\n.addons-bottom-panel-button-bar .sa-agent-toggle-button {\n  box-sizing: border-box;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  gap: 6px;\n  height: 24px;\n  min-height: 24px;\n  margin: 0;\n  padding: 0 12px;\n  border: 0;\n  border-top: 2px solid transparent;\n  border-right: 1px solid var(--ui-black-transparent);\n  border-bottom: 0;\n  border-left: 2px solid transparent;\n  border-radius: 0;\n  color: var(--text-primary-transparent);\n  background: var(--ui-white);\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 12px;\n  font-weight: normal;\n  line-height: 1;\n  white-space: nowrap;\n  transition: none;\n}\n\n.addons-bottom-panel-button-bar .sa-agent-toggle-button:hover {\n  background: var(--ui-primary);\n}\n\n.addons-bottom-panel-button-bar .sa-agent-toggle-button.sa-agent-toggle-active {\n  color: var(--looks-secondary) !important;\n  background: var(--ui-white) !important;\n  border-bottom: 2px solid var(--looks-secondary) !important;\n  font-weight: bold !important;\n}\n\n.addons-bottom-panel-button-bar .sa-agent-toggle-button.sa-agent-toggle-active:hover {\n  background: var(--ui-white) !important;\n}\n\n.addons-bottom-panel-button-bar .sa-agent-toggle-button.sa-agent-toggle-active .sa-agent-toggle-label {\n  color: var(--looks-secondary) !important;\n  font-weight: bold !important;\n}\n\n.addons-bottom-panel-button-bar .sa-agent-toggle-button .sa-agent-toggle-icon {\n  width: 16px !important;\n  height: 16px !important;\n  margin: 0 !important;\n  filter: grayscale(100%) !important;\n  transition: filter 0.2s ease !important;\n}\n\n/* 仅在激活状态下图标恢复主题色，hover 状态保持灰度 */\n.addons-bottom-panel-button-bar .sa-agent-toggle-button.sa-agent-toggle-active .sa-agent-toggle-icon {\n  filter: none !important;\n}\n\n/* VSCode 布局下的侧边栏按钮样式 - 严格对齐 SPA、AddToBar 与 Terminal 规范 */\n.sa-agent-toggle-tab.vscode-tab,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab {\n  box-sizing: border-box;\n  display: flex;\n  flex-direction: column;\n  align-items: center;\n  justify-content: center;\n  width: 40px;\n  height: 40px !important;\n  min-width: 40px;\n  min-height: 40px !important;\n  flex-grow: 0;\n  flex-shrink: 0;\n  padding: 5px 0 !important;\n  margin: 0 !important;\n  border: 0 !important;\n  border-radius: 0 !important;\n  color: inherit;\n  background-color: transparent !important;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 0;\n  line-height: 0;\n  outline: none;\n  appearance: none;\n  position: relative;\n  transition: none;\n}\n\n.sa-agent-toggle-tab.vscode-tab:hover,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab:hover {\n  border-color: transparent !important;\n}\n\n/* VSCode 侧边栏按钮图标 - 默认未激活状态为 100% 灰度 */\n.sa-agent-toggle-tab.vscode-tab .sa-agent-toggle-icon,\n.sa-agent-toggle-tab.vscode-tab img,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab .sa-agent-toggle-icon,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab img {\n  width: 22px;\n  height: auto;\n  margin: 0 !important;\n  filter: grayscale(100%);\n  -webkit-filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\n/* VSCode 侧边栏按钮 hover 状态：规范只提升亮度（brightness(150%)），保持灰度，不包含饱和度 */\n.sa-agent-toggle-tab.vscode-tab:not(.sa-agent-toggle-active):not(.is-selected):hover .sa-agent-toggle-icon,\n.sa-agent-toggle-tab.vscode-tab:not(.sa-agent-toggle-active):not(.is-selected):hover img,\n[class*='tabs'][class*='vscodeList']\n  .sa-agent-toggle-tab.vscode-tab:not(.sa-agent-toggle-active):not(.is-selected):hover\n  .sa-agent-toggle-icon,\n[class*='tabs'][class*='vscodeList']\n  .sa-agent-toggle-tab.vscode-tab:not(.sa-agent-toggle-active):not(.is-selected):hover\n  img {\n  filter: brightness(150%) grayscale(100%) !important;\n  -webkit-filter: brightness(150%) grayscale(100%) !important;\n}\n\n.sa-agent-toggle-tab.vscode-tab:focus-visible,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab:focus-visible {\n  outline: 2px solid var(--looks-secondary);\n  outline-offset: -2px;\n}\n\n/* VSCode 布局下按钮激活/选中状态：背景变白，左侧呈现主题强调色指示条 */\n.sa-agent-toggle-tab.vscode-tab.sa-agent-toggle-active,\n.sa-agent-toggle-tab.vscode-tab.is-selected,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab.sa-agent-toggle-active,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab.is-selected {\n  background-color: var(--ui-white) !important;\n  box-shadow: inset 3px 0px 0px 0px var(--looks-secondary) !important;\n}\n\n/* 激活状态下图标恢复主题色（移除灰度，展现饱和度） */\n.sa-agent-toggle-tab.vscode-tab.sa-agent-toggle-active .sa-agent-toggle-icon,\n.sa-agent-toggle-tab.vscode-tab.sa-agent-toggle-active img,\n.sa-agent-toggle-tab.vscode-tab.is-selected .sa-agent-toggle-icon,\n.sa-agent-toggle-tab.vscode-tab.is-selected img,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab.sa-agent-toggle-active .sa-agent-toggle-icon,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab.sa-agent-toggle-active img,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab.is-selected .sa-agent-toggle-icon,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab.is-selected img {\n  filter: grayscale(0%) !important;\n  -webkit-filter: grayscale(0%) !important;\n}\n\n.sa-agent-settings-panel {\n  display: none;\n  flex: 1;\n  flex-direction: column;\n  min-height: 0;\n  overflow-y: auto;\n  box-sizing: border-box;\n  padding: 10px 12px 12px;\n  color: var(--text-primary);\n  background: var(--ui-white);\n}\n\n.sa-agent-settings-header {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  flex-shrink: 0;\n  padding-bottom: 8px;\n  margin-bottom: 12px;\n  border-bottom: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-settings-back {\n  box-sizing: border-box;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 24px;\n  height: 24px;\n  min-width: 24px;\n  padding: 0;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  transition: all 0.15s ease;\n}\n\n.sa-agent-settings-back:hover {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-settings-back:active {\n  transform: scale(0.95);\n}\n\n.sa-agent-settings-back-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\n.sa-agent-settings-back:hover .sa-agent-settings-back-icon {\n  filter: none !important;\n}\n\n.sa-agent-settings-title {\n  font-size: 13px;\n  font-weight: bold;\n}\n\n.addons-bottom-panel .sa-agent-settings-panel {\n  width: 100%;\n  max-width: 960px;\n  align-self: center;\n}\n\n.addons-side-bar .sa-agent-settings-panel {\n  padding: 8px;\n}\n\n.sa-agent-settings {\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n}\n\n.sa-agent-settings-field {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n}\n\n.sa-agent-settings-field-toggle {\n  flex-direction: row;\n  align-items: center;\n  justify-content: space-between;\n  gap: 12px;\n  cursor: pointer;\n}\n\n.sa-agent-settings-label {\n  font-size: 12px;\n  font-weight: bold;\n  color: var(--text-primary);\n}\n\n.sa-agent-settings-input {\n  box-sizing: border-box;\n  width: 100%;\n  min-height: 32px;\n  padding: 6px 8px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  outline: none;\n  color: var(--text-primary);\n  background: var(--ui-white);\n  font-family: inherit;\n  font-size: 12px;\n  transition: none;\n}\n\n.sa-agent-settings-input:focus {\n  border-color: var(--looks-secondary);\n}\n\n.sa-agent-settings-checkbox {\n  flex-shrink: 0;\n  width: 16px;\n  height: 16px;\n  margin: 2px 0;\n  align-self: flex-start;\n  cursor: pointer;\n}\n\n.sa-agent-settings-textarea {\n  min-height: 100px;\n  resize: vertical;\n  font-family: 'Courier New', monospace;\n}\n\n.sa-agent-settings-select {\n  height: auto;\n  min-height: 28px;\n  padding: 4px 6px;\n  cursor: pointer;\n}\n\n.sa-agent-settings-note {\n  font-size: 11px;\n  line-height: 1.4;\n  opacity: 0.7;\n}\n\n.sa-agent-settings-hint {\n  font-size: 11px;\n  line-height: 1.4;\n  opacity: 0.7;\n  overflow-wrap: anywhere;\n}\n\n.sa-agent-settings-request-json {\n  box-sizing: border-box;\n  max-height: 260px;\n  margin: 0;\n  padding: 8px;\n  overflow: auto;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  background: rgba(0, 0, 0, 0.08);\n  color: var(--text-primary);\n  font-family: 'Courier New', monospace;\n  font-size: 11px;\n  line-height: 1.5;\n  white-space: pre;\n}\n\n.sa-agent-settings-error {\n  color: #d93025;\n  font-size: 12px;\n}\n\n.sa-agent-settings-buttons {\n  display: flex;\n  justify-content: flex-end;\n  gap: 8px;\n  padding-top: 4px;\n}\n\n/* 内部滚动条统一规范：细长矩形（无圆角，现代 IDE 极简风格） */\n.sa-agent-container *::-webkit-scrollbar,\n.sa-agent-messages::-webkit-scrollbar,\n.sa-agent-settings-panel::-webkit-scrollbar,\n.sa-agent-conversation-list::-webkit-scrollbar,\n.sa-agent-session-panel::-webkit-scrollbar {\n  width: 4px !important;\n  height: 4px !important;\n}\n\n.sa-agent-container *::-webkit-scrollbar-track,\n.sa-agent-messages::-webkit-scrollbar-track,\n.sa-agent-settings-panel::-webkit-scrollbar-track,\n.sa-agent-conversation-list::-webkit-scrollbar-track,\n.sa-agent-session-panel::-webkit-scrollbar-track {\n  background: transparent !important;\n}\n\n.sa-agent-container *::-webkit-scrollbar-thumb,\n.sa-agent-messages::-webkit-scrollbar-thumb,\n.sa-agent-settings-panel::-webkit-scrollbar-thumb,\n.sa-agent-conversation-list::-webkit-scrollbar-thumb,\n.sa-agent-session-panel::-webkit-scrollbar-thumb {\n  border-radius: 0 !important;\n  background: rgba(128, 128, 128, 0.35) !important;\n  transition: background 0.15s ease;\n}\n\n.sa-agent-container *::-webkit-scrollbar-thumb:hover,\n.sa-agent-messages::-webkit-scrollbar-thumb:hover,\n.sa-agent-settings-panel::-webkit-scrollbar-thumb:hover,\n.sa-agent-conversation-list::-webkit-scrollbar-thumb:hover,\n.sa-agent-session-panel::-webkit-scrollbar-thumb:hover {\n  background: rgba(128, 128, 128, 0.6) !important;\n}\n\n.sa-agent-container *::-webkit-scrollbar-corner {\n  background: transparent !important;\n}\n\n.sa-agent-container,\n.sa-agent-container * {\n  scrollbar-width: thin;\n  scrollbar-color: rgba(128, 128, 128, 0.35) transparent;\n}\n\n.sa-agent-md-table-wrap {\n  max-width: 100%;\n  margin: 8px 0;\n  overflow-x: auto;\n  -webkit-overflow-scrolling: touch;\n}\n\n.sa-agent-md-table {\n  width: max-content;\n  min-width: 100%;\n  border-collapse: collapse;\n  font-size: 12px;\n  line-height: 1.5;\n}\n\n.sa-agent-md-table th,\n.sa-agent-md-table td {\n  padding: 4px 8px;\n  border: 1px solid var(--ui-black-transparent);\n  text-align: left;\n  vertical-align: top;\n}\n\n.sa-agent-md-table th {\n  font-weight: bold;\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-md-table tr:nth-child(even) td {\n  background: rgba(0, 0, 0, 0.04);\n}\n\n.sa-agent-md-table pre,\n.sa-agent-md-table code {\n  white-space: pre-wrap;\n}\n\n.sa-agent-md-task {\n  width: 14px;\n  height: 14px;\n  margin: 0 6px 0 0;\n  vertical-align: middle;\n  cursor: default;\n  accent-color: var(--looks-secondary);\n}\n\n.sa-agent-md-image {\n  display: inline-block;\n  padding: 1px 6px;\n  border: 1px dashed var(--ui-black-transparent);\n  border-radius: 3px;\n  font-size: 12px;\n  opacity: 0.85;\n}\n\n/* Scrathon converter & debug window (standalone, draggable) */\n.sa-agent-scrathon-window {\n  position: fixed;\n  top: 90px;\n  left: 90px;\n  display: none;\n  flex-direction: column;\n  width: 560px;\n  height: 480px;\n  min-width: 360px;\n  min-height: 280px;\n  box-sizing: border-box;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 8px;\n  background: var(--ui-white);\n  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);\n  color: var(--text-primary);\n  z-index: 1000;\n  overflow: hidden;\n  resize: both;\n}\n\n.sa-agent-scrathon-header {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-shrink: 0;\n  padding: 8px 12px;\n  border-bottom: 1px solid var(--ui-black-transparent);\n  background: var(--ui-primary-transparent);\n  cursor: move;\n  user-select: none;\n}\n\n.sa-agent-scrathon-title {\n  font-size: 13px;\n  font-weight: bold;\n}\n\n.sa-agent-scrathon-close {\n  border: none;\n  background: none;\n  color: inherit;\n  font-size: 20px;\n  line-height: 1;\n  padding: 0 4px;\n  cursor: pointer;\n}\n\n.sa-agent-scrathon-body {\n  display: flex;\n  flex: 1;\n  flex-direction: column;\n  gap: 8px;\n  min-height: 0;\n  padding: 10px;\n}\n\n.sa-agent-scrathon-toolbar {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  flex-shrink: 0;\n  flex-wrap: wrap;\n}\n\n.sa-agent-scrathon-target-group {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  min-width: 180px;\n}\n\n.sa-agent-scrathon-label {\n  font-size: 12px;\n  font-weight: bold;\n  white-space: nowrap;\n}\n\n.sa-agent-scrathon-select {\n  flex: 1;\n  min-height: 28px;\n  padding: 4px 6px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  background: var(--ui-white);\n  color: var(--text-primary);\n  font-size: 12px;\n}\n\n.sa-agent-scrathon-buttons {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  flex-shrink: 0;\n  flex-wrap: wrap;\n}\n\n.sa-agent-scrathon-editor-header {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  padding: 2px 2px;\n  font-size: 11px;\n}\n\n.sa-agent-scrathon-panel-actions {\n  display: flex;\n  align-items: center;\n  gap: 4px;\n}\n\n.sa-agent-scrathon-panel-btn {\n  border: 1px solid var(--ui-black-transparent);\n  background: var(--ui-white);\n  border-radius: 4px;\n  font-size: 11px;\n  padding: 2px 6px;\n  cursor: pointer;\n  color: var(--text-primary);\n  line-height: 1.2;\n}\n\n.sa-agent-scrathon-panel-btn:hover {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-scrathon-code {\n  flex: 1;\n  min-height: 0;\n  box-sizing: border-box;\n  width: 100%;\n  padding: 8px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  outline: none;\n  resize: none;\n  background: var(--ui-white);\n  color: var(--text-primary);\n  font-family: 'Courier New', monospace;\n  font-size: 12px;\n  line-height: 1.5;\n  white-space: pre;\n  overflow: auto;\n  tab-size: 4;\n}\n\n.sa-agent-scrathon-code:focus {\n  border-color: var(--looks-secondary);\n}\n\n.sa-agent-scrathon-status {\n  flex-shrink: 0;\n  max-height: 90px;\n  margin: 0;\n  padding: 4px 6px;\n  border-radius: 4px;\n  background: rgba(0, 0, 0, 0.03);\n  overflow: auto;\n  font-family: 'Courier New', monospace;\n  font-size: 11px;\n  line-height: 1.4;\n  white-space: pre-wrap;\n  color: var(--text-primary);\n}\n\n.sa-agent-scrathon-status-error {\n  color: #d93025;\n  background: rgba(217, 48, 37, 0.08);\n}\n\n.sa-agent-scrathon-status-success {\n  color: #0d8050;\n  background: rgba(13, 128, 80, 0.08);\n}\n\n.sa-agent-scrathon-window ::-webkit-scrollbar {\n  width: 8px;\n  height: 8px;\n}\n\n.sa-agent-scrathon-window ::-webkit-scrollbar-thumb {\n  border-radius: 0;\n  background: rgba(128, 128, 128, 0.35);\n}\n\n.sa-agent-scrathon-window ::-webkit-scrollbar-thumb:hover {\n  background: rgba(128, 128, 128, 0.6);\n}\n"],"sourceRoot":""}]);
+
+/* --- Context dial ------------------------------------------------------- */
+.sa-agent-context-dial {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.sa-agent-dial-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 50%;
+  color: var(--text-primary);
+  background: transparent;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.sa-agent-dial-trigger:hover,
+.sa-agent-dial-open .sa-agent-dial-trigger {
+  border-color: var(--ui-black-transparent);
+  background: var(--ui-primary-transparent);
+}
+
+.sa-agent-dial-ring {
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  transform: rotate(-90deg);
+}
+
+.sa-agent-dial-track {
+  stroke: rgba(128, 128, 128, 0.25);
+}
+
+.sa-agent-dial-value {
+  transition: stroke-dashoffset 0.35s ease, stroke 0.2s ease;
+}
+
+.sa-agent-dial-is-ok .sa-agent-dial-value {
+  stroke: #12b886;
+}
+
+.sa-agent-dial-is-warn .sa-agent-dial-value {
+  stroke: #f59f00;
+}
+
+.sa-agent-dial-is-danger .sa-agent-dial-value {
+  stroke: #f03e3e;
+}
+
+/* Popover ---------------------------------------------------------------- */
+.sa-agent-dial-popover {
+  position: fixed;
+  z-index: 60;
+  box-sizing: border-box;
+  width: 264px;
+  max-width: calc(100vw - 16px);
+  max-height: min(420px, calc(100vh - 24px));
+  overflow-y: auto;
+  padding: 12px;
+  border: 1px solid var(--ui-black-transparent);
+  border-radius: 10px;
+  background: var(--ui-white);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+  color: var(--text-primary);
+}
+
+.sa-agent-dial-popover[hidden] {
+  display: none;
+}
+
+.sa-agent-dial-popover-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+
+.sa-agent-dial-popover-title {
+  font-size: 12px;
+  font-weight: bold;
+}
+
+.sa-agent-dial-close {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  color: var(--text-primary);
+  background: transparent;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0.6;
+}
+
+.sa-agent-dial-close:hover {
+  background: var(--ui-primary-transparent);
+  opacity: 1;
+}
+
+.sa-agent-dial-summary {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.sa-agent-dial-summary-percent {
+  font-size: 20px;
+  font-weight: bold;
+  font-variant-numeric: tabular-nums;
+}
+
+.sa-agent-dial-summary-used {
+  font-size: 11px;
+  opacity: 0.7;
+  font-variant-numeric: tabular-nums;
+}
+
+.sa-agent-dial-source {
+  margin-top: 2px;
+  font-size: 10px;
+  opacity: 0.55;
+}
+
+.sa-agent-dial-bar {
+  display: flex;
+  gap: 2px;
+  height: 6px;
+  margin: 10px 0 8px;
+  border-radius: 3px;
+  overflow: hidden;
+  background: rgba(128, 128, 128, 0.2);
+}
+
+.sa-agent-dial-bar-segment {
+  flex-basis: 0;
+  height: 100%;
+  transition: flex-grow 0.35s ease;
+}
+
+.sa-agent-dial-bar-system {
+  background: #845ef7;
+}
+
+.sa-agent-dial-bar-tools {
+  background: #12b886;
+}
+
+.sa-agent-dial-bar-messages {
+  background: #f59f00;
+}
+
+.sa-agent-dial-legend {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.sa-agent-dial-legend-row {
+  display: grid;
+  grid-template-columns: 8px 1fr auto;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+}
+
+.sa-agent-dial-legend-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+.sa-agent-dial-legend-name {
+  opacity: 0.8;
+}
+
+.sa-agent-dial-legend-value {
+  opacity: 0.7;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Effort slider ---------------------------------------------------------- */
+.sa-agent-dial-effort-block {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--ui-black-transparent);
+}
+
+.sa-agent-dial-effort-title {
+  margin-bottom: 8px;
+  font-size: 12px;
+  font-weight: bold;
+  text-align: center;
+}
+
+.sa-agent-dial-slider-track {
+  position: relative;
+  width: 100%;
+  height: 20px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: rgba(128, 128, 128, 0.22);
+}
+
+/* The fill swallows the knob and runs 4px past its right edge:
+   4px inset + 12px thumb + 4px overhang, then the travel range. */
+.sa-agent-dial-slider-fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: calc(20px + (100% - 20px) * var(--sa-agent-slider-value, 0));
+  border-radius: 999px;
+  background: var(--sa-agent-slider-color, #12b886);
+  pointer-events: none;
+}
+
+.sa-agent-dial-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  position: absolute;
+  top: 0;
+  /* Horizontal inset so the thumb never touches the rounded ends. Inset via
+     the box model because range inputs handle padding inconsistently. */
+  left: 4px;
+  box-sizing: border-box;
+  width: calc(100% - 8px);
+  height: 20px;
+  margin: 0;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.sa-agent-dial-slider:focus {
+  outline: none;
+}
+
+.sa-agent-dial-slider::-webkit-slider-runnable-track {
+  height: 20px;
+  border-radius: 999px;
+  background: transparent;
+}
+
+.sa-agent-dial-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  margin-top: 4px;
+  border: none;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
+  cursor: grab;
+  transition: box-shadow 0.2s ease;
+}
+
+.sa-agent-dial-slider::-moz-range-track {
+  height: 20px;
+  border-radius: 999px;
+  background: transparent;
+}
+
+.sa-agent-dial-slider::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border: none;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
+  cursor: grab;
+}
+
+/* Maximum effort glows so the strongest setting is unmistakable. */
+.sa-agent-dial-slider[data-effort='max']::-webkit-slider-thumb {
+  box-shadow:
+    0 0 0 3px rgba(132, 94, 247, 0.28),
+    0 1px 2px rgba(0, 0, 0, 0.4);
+}
+
+.sa-agent-dial-slider[data-effort='max']::-moz-range-thumb {
+  box-shadow:
+    0 0 0 3px rgba(132, 94, 247, 0.28),
+    0 1px 2px rgba(0, 0, 0, 0.4);
+}
+
+.sa-agent-dial-slider:active::-webkit-slider-thumb {
+  cursor: grabbing;
+}
+
+.sa-agent-dial-ticks {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 6px;
+  font-size: 10px;
+}
+
+.sa-agent-dial-tick {
+  opacity: 0.55;
+  transition: color 0.2s ease, opacity 0.2s ease;
+}
+
+.sa-agent-dial-tick-active {
+  color: var(--sa-agent-slider-color, #12b886);
+  font-weight: bold;
+  opacity: 1;
+}
+
+/* --- Settings sections -------------------------------------------------- */
+.sa-agent-settings-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 14px;
+  border-top: 1px solid var(--ui-black-transparent);
+}
+
+.sa-agent-settings-section:first-child {
+  padding-top: 0;
+  border-top: none;
+}
+
+.sa-agent-settings-section-title {
+  font-size: 12px;
+  font-weight: bold;
+  letter-spacing: 0.02em;
+  opacity: 0.9;
+}
+
+.sa-agent-settings-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 10px;
+}
+
+.addons-side-bar .sa-agent-settings-grid {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.sa-agent-settings-details {
+  box-sizing: border-box;
+  padding: 8px;
+  border: 1px solid var(--ui-black-transparent);
+  border-radius: 6px;
+}
+
+.sa-agent-settings-details-summary {
+  font-size: 12px;
+  font-weight: bold;
+  cursor: pointer;
+  user-select: none;
+}
+
+.sa-agent-settings-details .sa-agent-settings-hint {
+  margin-top: 6px;
+}
+
+.sa-agent-settings-details .sa-agent-settings-request-json {
+  max-height: 220px;
+  margin-top: 8px;
+}
+`, "",{"version":3,"sources":["webpack://./src/addons/addons/astras-copilot/agent.css"],"names":[],"mappings":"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","sourcesContent":[".sa-agent-container {\n  display: flex;\n  flex-direction: column;\n  width: 100%;\n  height: 100%;\n  min-height: 0;\n  overflow: hidden;\n  color: var(--text-primary);\n  background: var(--ui-white);\n  box-sizing: border-box;\n}\n\n.addons-side-bar .sa-agent-container {\n  margin: 0;\n}\n\n.addons-bottom-panel .sa-agent-container {\n  width: calc(100% + 20px);\n  height: calc(100% + 20px);\n  margin: -10px;\n}\n\n.sa-agent-header {\n  position: relative;\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  flex-shrink: 0;\n  padding: 6px 8px 6px 12px;\n  border-bottom: 1px solid var(--ui-black-transparent);\n  background: var(--ui-white);\n}\n\n.sa-agent-heading {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  min-width: 0;\n  font-size: 13px;\n  font-weight: bold;\n}\n\n.sa-agent-heading-text {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.sa-agent-header-actions {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  flex-shrink: 0;\n}\n\n.sa-agent-session-menu {\n  position: static;\n}\n\n.sa-agent-session-summary {\n  list-style: none;\n  cursor: pointer;\n}\n\n.sa-agent-session-summary .sa-agent-icon {\n  width: 16px;\n  height: 16px;\n}\n\n.sa-agent-session-summary::-webkit-details-marker {\n  display: none;\n}\n\n.sa-agent-session-panel {\n  position: absolute;\n  z-index: 20;\n  top: calc(100% + 6px);\n  right: 8px;\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n  box-sizing: border-box;\n  width: 240px;\n  max-width: calc(100% - 16px);\n  max-height: min(320px, 55vh);\n  overflow: auto;\n  padding: 12px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 8px;\n  background: var(--ui-white);\n  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.15);\n}\n\n.sa-agent-session-permission {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 12px;\n  font-size: 12px;\n  cursor: pointer;\n}\n\n.sa-agent-conversation-toggle {\n  flex-shrink: 0;\n}\n\n.sa-agent-container.sa-agent-wide .sa-agent-conversation-toggle {\n  display: none;\n}\n\n.sa-agent-icon,\n.sa-agent-conversation-toggle-icon,\n.sa-agent-new-chat-button-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\n.sa-agent-icon-button:hover .sa-agent-icon,\n.sa-agent-icon-button:hover .sa-agent-conversation-toggle-icon,\n.sa-agent-icon-button:hover .sa-agent-new-chat-button-icon {\n  filter: none !important;\n}\n\n.sa-agent-content {\n  position: relative;\n  display: flex;\n  flex: 1;\n  min-height: 0;\n  overflow: hidden;\n}\n\n.sa-agent-main {\n  display: flex;\n  flex: 1;\n  flex-direction: column;\n  min-width: 0;\n  min-height: 0;\n}\n\n.sa-agent-conversation-pane {\n  display: none;\n  flex-direction: column;\n  flex-shrink: 0;\n  width: 200px;\n  min-height: 0;\n  border-right: 1px solid var(--ui-black-transparent);\n  background: var(--ui-white);\n}\n\n.sa-agent-container.sa-agent-wide .sa-agent-conversation-pane {\n  display: flex;\n}\n\n.sa-agent-container.sa-agent-narrow.sa-agent-conversation-open .sa-agent-conversation-pane {\n  display: flex;\n  position: absolute;\n  inset: 0;\n  z-index: 10;\n  width: 100%;\n  border-right: 0;\n}\n\n.sa-agent-conversation-pane-header {\n  display: flex;\n  align-items: center;\n  flex-shrink: 0;\n  padding: 8px 10px;\n  border-bottom: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-conversation-pane-title {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  font-size: 11px;\n  font-weight: bold;\n  opacity: 0.65;\n}\n\n.sa-agent-conversation-list {\n  position: relative;\n  flex: 1;\n  min-height: 0;\n  overflow-y: auto;\n  overflow-x: hidden;\n  padding: 6px;\n  display: flex;\n  flex-direction: column;\n  gap: 2px;\n}\n\n.sa-agent-conversation-item {\n  display: flex;\n  align-items: center;\n  gap: 2px;\n  min-width: 0;\n  border-radius: 4px;\n}\n\n.sa-agent-conversation-item:hover {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-conversation-item-active {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-conversation-item-confirming {\n  flex-wrap: wrap;\n}\n\n.sa-agent-delete-confirm {\n  flex: 0 0 100%;\n  box-sizing: border-box;\n  padding: 8px;\n  border-top: 1px solid var(--ui-black-transparent);\n  font-size: 11px;\n  line-height: 1.5;\n  overflow-wrap: anywhere;\n}\n\n.sa-agent-delete-actions {\n  display: flex;\n  justify-content: flex-end;\n  gap: 6px;\n  margin-top: 8px;\n}\n\n.sa-agent-delete-accept {\n  color: #d93025;\n}\n\n.sa-agent-conversation-item-title {\n  flex: 1;\n  min-width: 0;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  padding: 6px 4px 6px 8px;\n  border: 0;\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 12px;\n  text-align: left;\n}\n\n.sa-agent-conversation-item-active .sa-agent-conversation-item-title {\n  font-weight: bold;\n}\n\n.sa-agent-conversation-item-actions {\n  display: flex;\n  align-items: center;\n  flex-shrink: 0;\n  opacity: 0.65;\n}\n\n.sa-agent-conversation-item:hover .sa-agent-conversation-item-actions,\n.sa-agent-conversation-item:focus-within .sa-agent-conversation-item-actions {\n  opacity: 1;\n}\n\n.sa-agent-conversation-action {\n  box-sizing: border-box;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 22px;\n  height: 22px;\n  padding: 0;\n  border: 0;\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 12px;\n  line-height: 1;\n}\n\n.sa-agent-conversation-action:hover {\n  background: var(--ui-black-transparent);\n}\n\n.sa-agent-conversation-action-icon {\n  width: 14px;\n  height: 14px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\n.sa-agent-conversation-action:hover .sa-agent-conversation-action-icon {\n  filter: none !important;\n}\n\n.sa-agent-conversation-rename {\n  box-sizing: border-box;\n  flex: 1;\n  min-width: 0;\n  height: 24px;\n  margin: 2px 0;\n  padding: 0 6px;\n  border: 1px solid var(--looks-secondary);\n  border-radius: 4px;\n  outline: none;\n  color: var(--text-primary);\n  background: var(--ui-white);\n  font-family: inherit;\n  font-size: 12px;\n}\n\n.sa-agent-icon-button {\n  box-sizing: border-box;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 24px;\n  height: 24px;\n  padding: 0;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 14px;\n  line-height: 1;\n  transition: none;\n}\n\n.sa-agent-icon-button:hover:not(:disabled) {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-icon-button:disabled {\n  opacity: 0.35;\n  cursor: not-allowed;\n}\n\n.sa-agent-settings-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\nbutton:hover .sa-agent-settings-icon {\n  filter: none !important;\n}\n\n.sa-agent-scrathon-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\nbutton:hover .sa-agent-scrathon-icon {\n  filter: none !important;\n}\n\n.sa-agent-position-switch {\n  position: relative;\n  display: flex;\n  align-items: center;\n}\n\n.sa-agent-rotate-button {\n  box-sizing: border-box;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 24px;\n  height: 24px;\n  min-width: 24px;\n  padding: 0;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 12px;\n  line-height: 1;\n  transition: none;\n}\n\n.sa-agent-rotate-button:hover {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-rotate-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\n.sa-agent-rotate-button:hover .sa-agent-rotate-icon {\n  filter: none !important;\n}\n\n.sa-agent-position-popup {\n  position: absolute;\n  top: 100%;\n  right: 0;\n  z-index: 20;\n  display: none;\n  flex-direction: column;\n  gap: 2px;\n  min-width: 132px;\n  margin-top: 4px;\n  padding: 4px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 6px;\n  background: var(--ui-white);\n  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);\n}\n\n.sa-agent-popup-button {\n  box-sizing: border-box;\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  width: 100%;\n  padding: 6px 10px;\n  border: 0;\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 12px;\n  text-align: left;\n  transition: none;\n}\n\n.sa-agent-popup-button:hover:not(:disabled) {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-popup-button:disabled {\n  opacity: 0.35;\n  cursor: not-allowed;\n}\n\n.sa-agent-popup-button.sa-agent-position-active {\n  color: var(--looks-secondary);\n  background: var(--ui-primary-transparent);\n  font-weight: bold;\n}\n\n.sa-agent-popup-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\n.sa-agent-popup-button:hover .sa-agent-popup-icon,\n.sa-agent-popup-button.sa-agent-position-active .sa-agent-popup-icon {\n  filter: none !important;\n}\n\n.sa-agent-messages {\n  flex: 1;\n  min-height: 0;\n  overflow-y: auto;\n  overflow-x: hidden;\n  padding: 12px;\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n}\n\n.addons-bottom-panel .sa-agent-messages,\n.addons-bottom-panel .sa-agent-composer {\n  box-sizing: border-box;\n  width: 100%;\n  max-width: 960px;\n  align-self: center;\n}\n\n.sa-agent-welcome {\n  margin: auto;\n  padding: 16px;\n  max-width: 420px;\n  text-align: center;\n  color: var(--text-primary);\n}\n\n.sa-agent-welcome-title {\n  margin-bottom: 8px;\n  font-size: 16px;\n  font-weight: bold;\n}\n\n.sa-agent-welcome-text {\n  font-size: 12px;\n  line-height: 1.5;\n  opacity: 0.8;\n}\n\n.sa-agent-message {\n  display: flex;\n  flex-direction: column;\n  max-width: 100%;\n  min-width: 0;\n  flex-shrink: 0;\n  gap: 6px;\n}\n\n.sa-agent-message-user {\n  align-items: flex-end;\n}\n\n.sa-agent-message-assistant {\n  align-items: flex-start;\n}\n\n.sa-agent-message-role {\n  margin: 0 4px 4px;\n  font-size: 10px;\n  font-weight: bold;\n  opacity: 0.65;\n}\n\n.sa-agent-bubble {\n  box-sizing: border-box;\n  min-width: 0;\n  max-width: 92%;\n  padding: 8px 10px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 8px;\n  font-size: 12px;\n  line-height: 1.5;\n  overflow-wrap: anywhere;\n}\n\n.sa-agent-message-user .sa-agent-bubble {\n  color: #ffffff;\n  background: var(--looks-secondary);\n  border-color: transparent;\n  border-bottom-right-radius: 2px;\n}\n\n.sa-agent-user-actions {\n  display: flex;\n  align-items: center;\n  gap: 3px;\n  margin-top: 3px;\n  opacity: 0.5;\n  transition: opacity 0.15s ease;\n}\n\n.sa-agent-message-user:hover .sa-agent-user-actions,\n.sa-agent-user-actions:focus-within {\n  opacity: 1;\n}\n\n.sa-agent-user-action-btn {\n  box-sizing: border-box;\n  display: inline-flex;\n  align-items: center;\n  gap: 3px;\n  height: 20px;\n  padding: 0 5px;\n  border: 1px solid transparent;\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 11px;\n  line-height: 1;\n  white-space: nowrap;\n  user-select: none;\n  transition: all 0.15s ease;\n}\n\n.sa-agent-user-action-btn:hover:not(:disabled) {\n  background: var(--ui-primary-transparent);\n  border-color: var(--ui-black-transparent);\n}\n\n.sa-agent-user-action-btn:active:not(:disabled) {\n  transform: scale(0.96);\n}\n\n.sa-agent-user-action-btn:disabled {\n  opacity: 0.4;\n  cursor: not-allowed;\n}\n\n.sa-agent-user-action-icon {\n  width: 12px;\n  height: 12px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.15s ease;\n}\n\n.sa-agent-user-action-btn:hover:not(:disabled) .sa-agent-user-action-icon {\n  filter: none !important;\n}\n\n.sa-agent-message-assistant .sa-agent-bubble {\n  color: var(--text-primary);\n  background: var(--ui-primary-transparent);\n  border-bottom-left-radius: 2px;\n}\n\n.sa-agent-text {\n  white-space: pre-wrap;\n}\n\n.sa-agent-streaming-bubble {\n  white-space: normal;\n}\n\n.sa-agent-streaming-bubble::after {\n  content: none;\n}\n\n.sa-agent-streaming-bubble .sa-agent-md > :last-child::after {\n  content: '▍';\n  margin-left: 1px;\n  opacity: 0.6;\n  animation: sa-agent-blink 1s steps(2, start) infinite;\n}\n\n@keyframes sa-agent-blink {\n  to {\n    visibility: hidden;\n  }\n}\n\n.sa-agent-md {\n  font-size: 12px;\n  line-height: 1.5;\n  white-space: normal;\n}\n\n.sa-agent-md > :first-child {\n  margin-top: 0;\n}\n\n.sa-agent-md > :last-child {\n  margin-bottom: 0;\n}\n\n.sa-agent-md p {\n  margin: 0 0 8px;\n  font-size: 12px;\n  line-height: 1.5;\n}\n\n.sa-agent-md h1,\n.sa-agent-md h2,\n.sa-agent-md h3,\n.sa-agent-md h4,\n.sa-agent-md h5,\n.sa-agent-md h6 {\n  margin: 12px 0 6px;\n  font-weight: bold;\n  line-height: 1.25;\n}\n\n.sa-agent-md h1 {\n  font-size: 16px;\n}\n\n.sa-agent-md h2 {\n  font-size: 15px;\n}\n\n.sa-agent-md h3 {\n  font-size: 14px;\n}\n\n.sa-agent-md h4 {\n  font-size: 13px;\n}\n\n.sa-agent-md h5,\n.sa-agent-md h6 {\n  font-size: 12px;\n}\n\n.sa-agent-md ul,\n.sa-agent-md ol {\n  margin: 4px 0 8px;\n  padding-left: 20px;\n  font-size: 12px;\n  line-height: 1.5;\n}\n\n.sa-agent-md li {\n  margin: 3px 0;\n  font-size: 12px;\n  line-height: 1.5;\n}\n\n.sa-agent-md blockquote {\n  margin: 6px 0;\n  padding: 2px 8px;\n  border-left: 3px solid var(--ui-black-transparent);\n  font-size: 12px;\n  line-height: 1.5;\n  opacity: 0.85;\n}\n\n.sa-agent-md a {\n  color: var(--looks-secondary);\n  text-decoration: underline;\n}\n\n.sa-agent-md code {\n  padding: 1px 4px;\n  border-radius: 3px;\n  background: rgba(0, 0, 0, 0.08);\n  font-family: 'Courier New', monospace;\n  font-size: 11px;\n  line-height: 1.4;\n}\n\n.sa-agent-md pre code {\n  padding: 0;\n  background: transparent;\n  font-size: inherit;\n}\n\n.sa-agent-message-user .sa-agent-md code {\n  background: rgba(0, 0, 0, 0.18);\n}\n\n.sa-agent-message-user .sa-agent-md a {\n  color: #ffffff;\n}\n\n.sa-agent-md-rule {\n  margin: 8px 0;\n  border: 0;\n  border-top: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-code {\n  max-width: 100%;\n  margin: 6px 0;\n  padding: 8px;\n  overflow-x: auto;\n  border-radius: 4px;\n  background: rgba(0, 0, 0, 0.08);\n  font-family: 'Courier New', monospace;\n  font-size: 11px;\n  line-height: 1.5;\n  white-space: pre;\n}\n\n.sa-agent-message-user .sa-agent-code {\n  background: rgba(0, 0, 0, 0.16);\n}\n\n.sa-agent-trace {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  width: 92%;\n  max-width: 640px;\n  min-width: 0;\n  margin: 2px 0 8px;\n  font-size: 11px;\n  line-height: 1.4;\n}\n\n.sa-agent-tool-stack {\n  min-width: 0;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 7px;\n  background: var(--ui-white);\n}\n\n.sa-agent-tool-stack-multiple:not([open]) {\n  margin-bottom: 6px;\n  box-shadow:\n    0 3px 0 -1px var(--ui-white),\n    0 3px 0 var(--ui-black-transparent),\n    0 6px 0 -1px var(--ui-white),\n    0 6px 0 var(--ui-black-transparent);\n}\n\n.sa-agent-tool-stack-summary {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  padding: 7px 9px;\n  cursor: pointer;\n  list-style: none;\n}\n\n.sa-agent-tool-stack-summary::-webkit-details-marker {\n  display: none;\n}\n\n.sa-agent-tool-stack-summary::before {\n  content: '▸';\n  flex-shrink: 0;\n}\n\n.sa-agent-tool-stack[open] > .sa-agent-tool-stack-summary::before {\n  content: '▾';\n}\n\n.sa-agent-tool-stack-summary > span:first-of-type {\n  flex-shrink: 0;\n}\n\n.sa-agent-tool-stack-state {\n  min-width: 0;\n  margin-left: auto;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  opacity: 0.65;\n}\n\n.sa-agent-tool-stack-body {\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n  padding: 0 6px 6px;\n}\n\n.sa-agent-reasoning {\n  box-sizing: border-box;\n  width: 92%;\n  min-width: 0;\n  border-left: 2px solid var(--ui-black-transparent);\n  padding-left: 10px;\n  font-size: 11px;\n  line-height: 1.5;\n}\n\n.sa-agent-reasoning > summary {\n  padding: 4px 0;\n  cursor: pointer;\n  opacity: 0.75;\n}\n\n.sa-agent-reasoning-body {\n  max-height: 280px;\n  overflow: auto;\n  padding: 6px 0;\n  overflow-wrap: anywhere;\n  opacity: 0.85;\n}\n\n.sa-agent-tool-row {\n  overflow: hidden;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 6px;\n  background: rgba(0, 0, 0, 0.03);\n}\n\n.sa-agent-tool {\n  display: block;\n}\n\n.sa-agent-tool-summary {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  padding: 5px 8px;\n  cursor: pointer;\n  list-style: none;\n}\n\n.sa-agent-tool-summary::-webkit-details-marker {\n  display: none;\n}\n\n.sa-agent-tool-summary::marker {\n  content: '';\n}\n\n.sa-agent-tool-name {\n  min-width: 0;\n  overflow: hidden;\n  font-weight: bold;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.sa-agent-tool-status {\n  flex-shrink: 0;\n  opacity: 0.7;\n}\n\n.sa-agent-tool-expand,\n.sa-agent-tool-collapse {\n  flex-shrink: 0;\n  margin-left: auto;\n  opacity: 0.55;\n}\n\n.sa-agent-tool-collapse {\n  display: none;\n}\n\n.sa-agent-tool[open] .sa-agent-tool-expand {\n  display: none;\n}\n\n.sa-agent-tool[open] .sa-agent-tool-collapse {\n  display: inline;\n}\n\n.sa-agent-tool-body {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  padding: 6px 8px 8px;\n  border-top: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-tool-line {\n  overflow-wrap: anywhere;\n}\n\n.sa-agent-tool-line-label {\n  margin-right: 4px;\n  font-weight: bold;\n  opacity: 0.6;\n}\n\n.sa-agent-tool-approval {\n  display: flex;\n  flex-direction: column;\n  align-items: stretch;\n  gap: 6px;\n  padding: 6px 8px;\n  border-top: 1px solid var(--ui-black-transparent);\n  background: rgba(0, 0, 0, 0.04);\n}\n\n.sa-agent-tool-approval-controls {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 6px;\n}\n\n.sa-agent-tool-approval-hint {\n  flex: 1 1 140px;\n  min-width: 0;\n  opacity: 0.75;\n}\n\n.sa-agent-tool-approval-button {\n  flex-shrink: 0;\n  padding: 3px 8px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  background: var(--ui-white);\n  color: var(--text-primary);\n  font-size: 11px;\n  cursor: pointer;\n}\n\n.sa-agent-tool-approval-button:hover {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-tool-allow {\n  border-color: var(--looks-secondary);\n  background: var(--looks-secondary);\n  color: #ffffff;\n}\n\n.sa-agent-tool-allow:hover {\n  background: var(--looks-secondary);\n  opacity: 0.9;\n}\n\n.sa-agent-tool-allow-all {\n  border-style: dashed;\n}\n\n/* Standalone Code Edit & Side-by-Side Split Diff */\n.sa-agent-code-edit {\n  display: flex;\n  flex-direction: column;\n  width: 100%;\n  box-sizing: border-box;\n  margin: 6px 0 10px 0;\n  border: none;\n  background: transparent;\n  font-family: Consolas, Monaco, 'Courier New', monospace;\n  font-size: 11px;\n}\n\n.sa-agent-code-edit-header {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  padding: 4px 0 6px 0;\n  font-size: 11px;\n  font-weight: 700;\n  color: var(--text-primary);\n  font-family: Consolas, Monaco, 'Courier New', monospace;\n  user-select: none;\n}\n\n.sa-agent-code-edit-title {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n}\n\n.sa-agent-code-edit-label {\n  color: var(--text-primary);\n  letter-spacing: 0.5px;\n}\n\n.sa-agent-code-edit-arrow {\n  color: var(--looks-secondary, #4c97ff);\n  font-weight: bold;\n}\n\n.sa-agent-code-edit-target {\n  color: var(--looks-secondary, #4c97ff);\n}\n\n.sa-agent-code-edit-meta {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n}\n\n.sa-agent-code-edit-stats {\n  display: flex;\n  gap: 6px;\n  font-weight: bold;\n  font-size: 11px;\n}\n\n.sa-agent-code-edit-status {\n  display: inline-block;\n  padding: 1px 6px;\n  border-radius: 4px;\n  font-size: 10px;\n  font-weight: bold;\n  text-transform: capitalize;\n}\n\n.sa-agent-code-edit-status.sa-agent-status-ok {\n  background: rgba(46, 160, 67, 0.15);\n  color: #2e9e4f;\n}\n\n.sa-agent-code-edit-status.sa-agent-status-awaiting {\n  background: rgba(217, 119, 6, 0.15);\n  color: #d97706;\n}\n\n.sa-agent-code-edit-status.sa-agent-status-denied,\n.sa-agent-code-edit-status.sa-agent-status-error {\n  background: rgba(207, 34, 46, 0.15);\n  color: #cf222e;\n}\n\n.sa-agent-code-edit-content {\n  width: 100%;\n  max-height: 420px;\n  overflow-y: auto;\n  overflow-x: hidden;\n  border-radius: 4px;\n  background: transparent;\n}\n\n.sa-agent-split-table {\n  display: flex;\n  flex-direction: column;\n  width: 100%;\n  min-width: 100%;\n}\n\n.sa-agent-split-row {\n  display: flex;\n  align-items: stretch;\n  width: 100%;\n  min-height: 20px;\n  line-height: 20px;\n  font-family: Consolas, Monaco, 'Courier New', monospace;\n  font-size: 11px;\n  border-radius: 2px;\n}\n\n.sa-agent-split-row:hover {\n  background-color: rgba(0, 0, 0, 0.03);\n}\n\n.sa-agent-split-left {\n  flex: 1;\n  min-width: 0;\n  box-sizing: border-box;\n  display: flex;\n  align-items: flex-start;\n  padding: 0 4px 0 0;\n  border-radius: 2px 0 0 2px;\n}\n\n.sa-agent-split-divider {\n  width: 16px;\n  min-width: 16px;\n  flex-shrink: 0;\n  text-align: center;\n  user-select: none;\n  color: var(--text-primary);\n  opacity: 0.35;\n  font-weight: 300;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n}\n\n.sa-agent-split-right {\n  flex: 1;\n  min-width: 0;\n  box-sizing: border-box;\n  display: flex;\n  align-items: flex-start;\n  padding: 0 0 0 4px;\n  border-radius: 0 2px 2px 0;\n}\n\n.sa-agent-split-mark {\n  width: 14px;\n  min-width: 14px;\n  flex-shrink: 0;\n  text-align: center;\n  user-select: none;\n  font-weight: bold;\n}\n\n.sa-agent-split-mark.is-add {\n  color: #2e9e4f;\n}\n\n.sa-agent-split-mark.is-mod {\n  color: #0969da;\n}\n\n.sa-agent-split-mark.is-del {\n  color: #cf222e;\n}\n\n.sa-agent-split-lineno {\n  width: 26px;\n  min-width: 26px;\n  flex-shrink: 0;\n  text-align: right;\n  padding-right: 6px;\n  user-select: none;\n  color: var(--text-primary);\n  opacity: 0.4;\n  font-size: 10px;\n}\n\n/* Wrap long lines inside each column so the center divider, row backgrounds\n   and line numbers stay aligned even in a narrow chat panel. */\n.sa-agent-split-text {\n  flex: 1;\n  min-width: 0;\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n  tab-size: 4;\n  color: var(--text-primary);\n}\n\n.sa-agent-split-left.is-del {\n  background-color: rgba(248, 81, 73, 0.15);\n}\n\n.sa-agent-split-left.is-del .sa-agent-split-lineno {\n  color: #cf222e;\n  opacity: 0.8;\n}\n\n.sa-agent-split-right.is-add {\n  background-color: rgba(46, 160, 67, 0.15);\n}\n\n.sa-agent-split-right.is-mod {\n  background-color: rgba(9, 105, 218, 0.12);\n}\n\n.sa-agent-split-hunk-header {\n  padding: 2px 4px;\n  color: var(--text-primary);\n  opacity: 0.55;\n  font-size: 10px;\n  user-select: none;\n  margin: 2px 0;\n}\n\n.sa-agent-code-edit-script-title {\n  padding: 4px 0 2px 0;\n  font-weight: 600;\n  font-size: 10px;\n  color: var(--text-primary);\n  opacity: 0.75;\n}\n\n.sa-agent-code-edit-approval {\n  margin-top: 6px;\n  padding: 6px 0;\n}\n\n.sa-agent-code-edit-empty {\n  padding: 6px 0;\n  opacity: 0.5;\n  font-style: italic;\n  font-size: 11px;\n}\n\n.sa-agent-code-edit-error {\n  margin-top: 4px;\n  padding: 4px 6px;\n  border-radius: 4px;\n  background: rgba(207, 34, 46, 0.1);\n  color: #cf222e;\n  font-size: 11px;\n}\n\n/* Diff Review Card */\n.sa-agent-diff-card {\n  display: flex;\n  flex-direction: column;\n  width: 100%;\n  box-sizing: border-box;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 6px;\n  overflow: hidden;\n  background: var(--ui-white);\n  font-family: Consolas, Monaco, 'Courier New', monospace;\n  font-size: 11px;\n}\n\n.sa-agent-diff-header {\n  display: flex;\n  flex-wrap: wrap;\n  justify-content: space-between;\n  align-items: center;\n  gap: 4px;\n  padding: 4px 8px;\n  background: rgba(0, 0, 0, 0.04);\n  border-bottom: 1px solid var(--ui-black-transparent);\n  font-size: 11px;\n  font-weight: 600;\n}\n\n.sa-agent-diff-title {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n}\n\n.sa-agent-diff-target-badge {\n  display: inline-block;\n  padding: 1px 6px;\n  border-radius: 4px;\n  background: var(--ui-primary-transparent);\n  color: var(--looks-secondary);\n  font-size: 10px;\n  font-weight: bold;\n}\n\n.sa-agent-diff-header-text {\n  color: var(--text-primary);\n}\n\n.sa-agent-diff-stats {\n  display: flex;\n  gap: 6px;\n  font-weight: bold;\n  font-size: 11px;\n}\n\n.sa-agent-diff-stat-add {\n  color: #2e9e4f;\n}\n\n.sa-agent-diff-stat-del {\n  color: #cf222e;\n}\n\n.sa-agent-diff-view-toggle {\n  display: inline-flex;\n  overflow: hidden;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n}\n\n.sa-agent-diff-view-button {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 24px;\n  height: 22px;\n  padding: 0;\n  border: 0;\n  border-right: 1px solid var(--ui-black-transparent);\n  color: var(--text-primary);\n  background: transparent;\n  opacity: 0.55;\n  cursor: pointer;\n}\n\n.sa-agent-diff-view-icon {\n  width: 14px;\n  height: 14px;\n  filter: none;\n}\n\n.sa-agent-diff-view-button:last-child {\n  border-right: 0;\n}\n\n.sa-agent-diff-view-button:hover {\n  background: var(--ui-primary-transparent);\n  opacity: 0.85;\n}\n\n.sa-agent-diff-view-button.is-active {\n  color: var(--looks-secondary);\n  background: var(--ui-primary-transparent);\n  opacity: 1;\n}\n\n.sa-agent-blocks-view {\n  display: none;\n  box-sizing: border-box;\n  max-height: 460px;\n  padding: 8px;\n  overflow: auto;\n  background: var(--ui-white);\n}\n\n.sa-agent-blocks-grid {\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n}\n\n.sa-agent-blocks-section {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  min-width: 0;\n}\n\n.sa-agent-blocks-label {\n  font-size: 10px;\n  font-weight: bold;\n  opacity: 0.8;\n}\n\n.sa-agent-blocks-section.is-before .sa-agent-blocks-label {\n  color: #cf222e;\n}\n\n.sa-agent-blocks-section.is-after .sa-agent-blocks-label {\n  color: #2e9e4f;\n}\n\n.sa-agent-blocks-svg {\n  max-width: 100%;\n  height: auto;\n}\n\n.sa-agent-blocks-empty,\n.sa-agent-blocks-error {\n  font-size: 11px;\n  line-height: 1.4;\n  opacity: 0.75;\n}\n\n.sa-agent-blocks-error {\n  color: #cf222e;\n  overflow-wrap: anywhere;\n}\n\n.sa-agent-blocks-fallback {\n  max-height: 220px;\n  margin: 4px 0 0;\n  padding: 8px;\n  overflow: auto;\n  border-radius: 4px;\n  background: rgba(0, 0, 0, 0.08);\n  font-family: 'Courier New', monospace;\n  font-size: 11px;\n  white-space: pre;\n}\n\n.sa-agent-diff-body {\n  max-height: 220px;\n  overflow-y: auto;\n  overflow-x: auto;\n  background: var(--ui-white);\n}\n\n.sa-agent-diff-script {\n  border-bottom: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-diff-script:last-child {\n  border-bottom: none;\n}\n\n.sa-agent-diff-script-header {\n  display: flex;\n  justify-content: space-between;\n  align-items: center;\n  padding: 3px 8px;\n  background: rgba(0, 0, 0, 0.02);\n  border-bottom: 1px solid rgba(0, 0, 0, 0.03);\n  font-weight: 600;\n  font-size: 11px;\n  color: var(--text-primary);\n}\n\n.sa-agent-diff-script-badge {\n  font-size: 9px;\n  padding: 1px 4px;\n  border-radius: 3px;\n  font-weight: bold;\n}\n\n.sa-agent-diff-script-badge.is-new {\n  background: rgba(46, 160, 67, 0.18);\n  color: #2e9e4f;\n}\n\n.sa-agent-diff-script-badge.is-delete {\n  background: rgba(207, 34, 46, 0.18);\n  color: #cf222e;\n}\n\n.sa-agent-diff-script-badge.is-modified {\n  background: rgba(9, 105, 218, 0.18);\n  color: #0969da;\n}\n\n.sa-agent-diff-lines {\n  display: flex;\n  flex-direction: column;\n}\n\n.sa-agent-diff-hunk-header {\n  padding: 2px 8px;\n  background: rgba(9, 105, 218, 0.08);\n  color: var(--text-primary);\n  opacity: 0.65;\n  font-size: 10px;\n  border-top: 1px solid rgba(0, 0, 0, 0.04);\n  border-bottom: 1px solid rgba(0, 0, 0, 0.04);\n}\n\n.sa-agent-diff-line {\n  display: flex;\n  align-items: baseline;\n  min-height: 18px;\n  line-height: 18px;\n  white-space: pre;\n}\n\n.sa-agent-diff-line-add {\n  background-color: rgba(46, 160, 67, 0.15);\n}\n\n.sa-agent-diff-line-del {\n  background-color: rgba(248, 81, 73, 0.15);\n}\n\n.sa-agent-diff-line-same {\n  background-color: transparent;\n  opacity: 0.85;\n}\n\n.sa-agent-diff-lineno {\n  width: 26px;\n  min-width: 26px;\n  text-align: right;\n  padding-right: 6px;\n  user-select: none;\n  color: var(--text-primary);\n  opacity: 0.35;\n  font-size: 10px;\n}\n\n.sa-agent-diff-prefix {\n  width: 14px;\n  min-width: 14px;\n  text-align: center;\n  user-select: none;\n  font-weight: bold;\n}\n\n.sa-agent-diff-line-add .sa-agent-diff-prefix {\n  color: #2e9e4f;\n}\n\n.sa-agent-diff-line-del .sa-agent-diff-prefix {\n  color: #cf222e;\n}\n\n.sa-agent-diff-text {\n  flex: 1;\n  padding-right: 8px;\n  tab-size: 4;\n  color: var(--text-primary);\n}\n\n.sa-agent-diff-empty {\n  padding: 8px;\n  text-align: center;\n  opacity: 0.6;\n  font-style: italic;\n  color: var(--text-primary);\n}\n\n.sa-agent-trace-dot {\n  width: 6px;\n  height: 6px;\n  flex-shrink: 0;\n  border-radius: 50%;\n  background: var(--ui-black-transparent);\n}\n\n.sa-agent-trace-ok .sa-agent-trace-dot {\n  background: #2e9e4f;\n}\n\n.sa-agent-trace-error .sa-agent-trace-dot,\n.sa-agent-trace-denied .sa-agent-trace-dot {\n  background: #d93025;\n}\n\n.sa-agent-trace-pending .sa-agent-trace-dot,\n.sa-agent-trace-awaiting .sa-agent-trace-dot {\n  background: var(--looks-secondary);\n  animation: sa-agent-pulse 1s ease-in-out infinite;\n}\n\n.sa-agent-tool-write {\n  border-left: 2px solid var(--looks-secondary);\n}\n\n.sa-agent-session-write span {\n  font-weight: bold;\n}\n\n@keyframes sa-agent-pulse {\n  0%,\n  100% {\n    opacity: 0.25;\n  }\n  50% {\n    opacity: 1;\n  }\n}\n\n.sa-agent-trace-pre {\n  max-height: 160px;\n  margin: 4px 0 0;\n  padding: 6px;\n  overflow: auto;\n  border-radius: 4px;\n  background: rgba(0, 0, 0, 0.06);\n  font-family: 'Courier New', monospace;\n  font-size: 10px;\n  line-height: 1.4;\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n}\n\n.sa-agent-status {\n  flex-shrink: 0;\n  font-size: 11px;\n  line-height: 1.4;\n  color: var(--text-primary);\n  opacity: 0.75;\n  overflow-wrap: anywhere;\n}\n\n.sa-agent-status.sa-agent-status-error {\n  color: #d93025;\n  opacity: 1;\n}\n\n.sa-agent-context-bar {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  flex-shrink: 0;\n  flex-wrap: wrap;\n  font-size: 10px;\n  color: var(--text-primary);\n}\n\n.sa-agent-compress-button {\n  min-height: 20px;\n  padding: 0 6px;\n  font-size: 10px;\n  flex-shrink: 0;\n}\n\n.sa-agent-composer {\n  flex-shrink: 0;\n  padding: 8px 10px 10px;\n  border-top: 1px solid var(--ui-black-transparent);\n  background: var(--ui-white);\n}\n\n.sa-agent-composer-card {\n  display: flex;\n  flex-direction: column;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 6px;\n  background: var(--ui-white);\n  padding: 5px 6px 4px;\n  box-sizing: border-box;\n  transition:\n    border-color 0.15s ease,\n    box-shadow 0.15s ease;\n}\n\n.sa-agent-composer-card:focus-within {\n  border-color: var(--looks-secondary);\n  box-shadow: 0 0 0 1px var(--looks-secondary);\n}\n\n.sa-agent-input {\n  width: 100%;\n  min-width: 0;\n  height: 20px;\n  min-height: 20px;\n  max-height: 160px;\n  padding: 0 4px;\n  overflow-y: hidden;\n  resize: none;\n  border: 0;\n  outline: none;\n  color: var(--text-primary);\n  background: transparent;\n  box-sizing: border-box;\n  font-family: inherit;\n  font-size: 12px;\n  line-height: 20px;\n  vertical-align: middle;\n}\n\n.sa-agent-input::placeholder {\n  color: var(--text-primary);\n  opacity: 0.45;\n  line-height: 20px;\n}\n\n.sa-agent-composer-toolbar {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding-top: 4px;\n  margin-top: 4px;\n  border-top: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-composer-toolbar-left {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  min-width: 0;\n  flex: 1;\n}\n\n.sa-agent-composer-toolbar-right {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  flex-shrink: 0;\n}\n\n.sa-agent-mode-button {\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  height: 24px;\n  padding: 0 7px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 11px;\n  font-weight: 500;\n  white-space: nowrap;\n  user-select: none;\n  transition: all 0.15s ease;\n}\n\n.sa-agent-mode-icon {\n  width: 13px;\n  height: 13px;\n  flex-shrink: 0;\n  transition: filter 0.15s ease;\n}\n\n.sa-agent-mode-button:hover {\n  background: var(--ui-primary-transparent);\n  border-color: var(--looks-secondary);\n}\n\n.sa-agent-mode-button:active {\n  transform: scale(0.96);\n}\n\n.sa-agent-mode-button.sa-agent-mode-build {\n  color: #ffffff;\n  border-color: var(--looks-secondary);\n  background: var(--looks-secondary);\n  font-weight: 600;\n}\n\n.sa-agent-mode-button.sa-agent-mode-build .sa-agent-mode-icon {\n  filter: brightness(0) invert(1) !important;\n}\n\n.sa-agent-mode-button.sa-agent-mode-build:hover {\n  filter: brightness(1.08);\n}\n\n.sa-agent-mode-button.sa-agent-mode-plan {\n  color: var(--text-primary);\n  opacity: 0.85;\n}\n\n.sa-agent-mode-button.sa-agent-mode-plan .sa-agent-mode-icon {\n  filter: grayscale(100%);\n}\n\n.sa-agent-mode-button.sa-agent-mode-plan:hover .sa-agent-mode-icon {\n  filter: none !important;\n}\n\n.sa-agent-model-select-wrapper {\n  position: relative;\n  display: inline-flex;\n  align-items: center;\n  flex: 0 1 auto;\n  min-width: 0;\n  max-width: none;\n}\n\n.sa-agent-model-select {\n  height: 24px;\n  width: auto;\n  min-width: 0;\n  max-width: none;\n  padding: 0 18px 0 7px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  outline: none;\n  color: var(--text-primary);\n  background-color: var(--ui-white);\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 11px;\n  font-weight: 500;\n  white-space: nowrap;\n  appearance: none;\n  -webkit-appearance: none;\n  transition:\n    border-color 0.15s ease,\n    background-color 0.15s ease;\n}\n\n.sa-agent-model-select:hover {\n  border-color: var(--looks-secondary);\n  background-color: var(--ui-primary-transparent);\n}\n\n.sa-agent-model-select:focus {\n  border-color: var(--looks-secondary);\n  box-shadow: 0 0 0 1px var(--looks-secondary);\n}\n\n/* 显式定义下拉展开选项的文字颜色与背景，杜绝因系统深浅色差异导致白底浅灰字或可读性差的问题 */\n.sa-agent-model-select option {\n  color: var(--text-primary) !important;\n  background-color: var(--ui-white) !important;\n  font-size: 12px;\n  font-weight: normal;\n  padding: 4px 8px;\n}\n\n.sa-agent-model-select option:checked {\n  color: var(--looks-secondary) !important;\n  background-color: var(--ui-primary-transparent) !important;\n  font-weight: 600;\n}\n\n.sa-agent-model-select-wrapper::after {\n  content: '';\n  position: absolute;\n  right: 6px;\n  pointer-events: none;\n  width: 0;\n  height: 0;\n  border-left: 3.5px solid transparent;\n  border-right: 3.5px solid transparent;\n  border-top: 4px solid var(--text-primary);\n  opacity: 0.6;\n  transition: opacity 0.15s ease;\n}\n\n.sa-agent-model-select-wrapper:hover::after {\n  opacity: 0.9;\n}\n\n.sa-agent-button {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: 4px;\n  height: 24px;\n  min-height: 24px;\n  padding: 0 10px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 12px;\n  font-weight: 600;\n  white-space: nowrap;\n  transition:\n    opacity 0.15s ease,\n    background 0.15s ease,\n    transform 0.1s ease;\n}\n\n.sa-agent-button:disabled {\n  opacity: 0.45;\n  cursor: not-allowed;\n}\n\n.sa-agent-button:active:not(:disabled) {\n  transform: scale(0.96);\n}\n\n.sa-agent-button-primary {\n  color: #ffffff;\n  background: var(--looks-secondary);\n  border-color: transparent;\n}\n\n.sa-agent-button-primary:hover:not(:disabled) {\n  filter: brightness(1.08);\n  opacity: 0.95;\n}\n\n.sa-agent-button-secondary {\n  color: var(--text-primary);\n  background: transparent;\n}\n\n.sa-agent-button-secondary:hover:not(:disabled) {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-stop-button {\n  color: #d93025;\n  border-color: rgba(217, 48, 37, 0.3);\n}\n\n.sa-agent-stop-button:hover:not(:disabled) {\n  background: rgba(217, 48, 37, 0.08);\n}\n\n.sa-agent-message-meta {\n  display: flex;\n  align-items: center;\n  gap: 5px;\n  margin-top: 4px;\n  font-size: 10px;\n  color: var(--text-primary);\n  opacity: 0.65;\n}\n\n.sa-agent-meta-badge {\n  display: inline-flex;\n  align-items: center;\n  gap: 3px;\n  padding: 1px 5px;\n  border-radius: 3px;\n  background: var(--ui-black-transparent);\n  font-size: 10px;\n  line-height: 1.3;\n}\n\n.sa-agent-meta-icon {\n  width: 11px;\n  height: 11px;\n  flex-shrink: 0;\n}\n\n.sa-agent-meta-mode-build {\n  color: var(--looks-secondary);\n  background: var(--ui-primary-transparent);\n  font-weight: 600;\n}\n\n.sa-agent-meta-mode-build .sa-agent-meta-icon {\n  filter: none !important;\n}\n\n.sa-agent-meta-mode-plan {\n  color: var(--text-primary);\n  background: var(--ui-black-transparent);\n}\n\n.sa-agent-meta-mode-plan .sa-agent-meta-icon {\n  filter: grayscale(100%);\n}\n\n.addons-side-bar .sa-agent-header {\n  padding: 6px 8px;\n}\n\n.addons-side-bar .sa-agent-heading {\n  font-size: 12px;\n}\n\n.addons-side-bar .sa-agent-messages {\n  padding: 8px;\n}\n\n.addons-side-bar .sa-agent-composer {\n  padding: 6px 6px 8px;\n}\n\n.addons-side-bar .sa-agent-message-role {\n  display: none;\n}\n\n.addons-side-bar .sa-agent-bubble {\n  max-width: 100%;\n}\n\n.addons-side-bar .sa-agent-button {\n  min-height: 24px;\n  padding: 0 7px;\n}\n\n.addons-side-bar .sa-agent-input {\n  height: 20px;\n  min-height: 20px;\n  max-height: 120px;\n  padding: 0 4px;\n  font-size: 12px;\n  line-height: 20px;\n}\n\n.sa-agent-toggle-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n}\n\n.sa-agent-toggle-label {\n  font-size: 12px;\n  color: var(--text-primary-transparent);\n}\n\n.addons-bottom-panel-button-bar .sa-agent-toggle-button {\n  box-sizing: border-box;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  gap: 6px;\n  height: 24px;\n  min-height: 24px;\n  margin: 0;\n  padding: 0 12px;\n  border: 0;\n  border-top: 2px solid transparent;\n  border-right: 1px solid var(--ui-black-transparent);\n  border-bottom: 0;\n  border-left: 2px solid transparent;\n  border-radius: 0;\n  color: var(--text-primary-transparent);\n  background: var(--ui-white);\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 12px;\n  font-weight: normal;\n  line-height: 1;\n  white-space: nowrap;\n  transition: none;\n}\n\n.addons-bottom-panel-button-bar .sa-agent-toggle-button:hover {\n  background: var(--ui-primary);\n}\n\n.addons-bottom-panel-button-bar .sa-agent-toggle-button.sa-agent-toggle-active {\n  color: var(--looks-secondary) !important;\n  background: var(--ui-white) !important;\n  border-bottom: 2px solid var(--looks-secondary) !important;\n  font-weight: bold !important;\n}\n\n.addons-bottom-panel-button-bar .sa-agent-toggle-button.sa-agent-toggle-active:hover {\n  background: var(--ui-white) !important;\n}\n\n.addons-bottom-panel-button-bar .sa-agent-toggle-button.sa-agent-toggle-active .sa-agent-toggle-label {\n  color: var(--looks-secondary) !important;\n  font-weight: bold !important;\n}\n\n.addons-bottom-panel-button-bar .sa-agent-toggle-button .sa-agent-toggle-icon {\n  width: 16px !important;\n  height: 16px !important;\n  margin: 0 !important;\n  filter: grayscale(100%) !important;\n  transition: filter 0.2s ease !important;\n}\n\n/* 仅在激活状态下图标恢复主题色，hover 状态保持灰度 */\n.addons-bottom-panel-button-bar .sa-agent-toggle-button.sa-agent-toggle-active .sa-agent-toggle-icon {\n  filter: none !important;\n}\n\n/* VSCode 布局下的侧边栏按钮样式 - 严格对齐 SPA、AddToBar 与 Terminal 规范 */\n.sa-agent-toggle-tab.vscode-tab,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab {\n  box-sizing: border-box;\n  display: flex;\n  flex-direction: column;\n  align-items: center;\n  justify-content: center;\n  width: 40px;\n  height: 40px !important;\n  min-width: 40px;\n  min-height: 40px !important;\n  flex-grow: 0;\n  flex-shrink: 0;\n  padding: 5px 0 !important;\n  margin: 0 !important;\n  border: 0 !important;\n  border-radius: 0 !important;\n  color: inherit;\n  background-color: transparent !important;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 0;\n  line-height: 0;\n  outline: none;\n  appearance: none;\n  position: relative;\n  transition: none;\n}\n\n.sa-agent-toggle-tab.vscode-tab:hover,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab:hover {\n  border-color: transparent !important;\n}\n\n/* VSCode 侧边栏按钮图标 - 默认未激活状态为 100% 灰度 */\n.sa-agent-toggle-tab.vscode-tab .sa-agent-toggle-icon,\n.sa-agent-toggle-tab.vscode-tab img,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab .sa-agent-toggle-icon,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab img {\n  width: 22px;\n  height: auto;\n  margin: 0 !important;\n  filter: grayscale(100%);\n  -webkit-filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\n/* VSCode 侧边栏按钮 hover 状态：规范只提升亮度（brightness(150%)），保持灰度，不包含饱和度 */\n.sa-agent-toggle-tab.vscode-tab:not(.sa-agent-toggle-active):not(.is-selected):hover .sa-agent-toggle-icon,\n.sa-agent-toggle-tab.vscode-tab:not(.sa-agent-toggle-active):not(.is-selected):hover img,\n[class*='tabs'][class*='vscodeList']\n  .sa-agent-toggle-tab.vscode-tab:not(.sa-agent-toggle-active):not(.is-selected):hover\n  .sa-agent-toggle-icon,\n[class*='tabs'][class*='vscodeList']\n  .sa-agent-toggle-tab.vscode-tab:not(.sa-agent-toggle-active):not(.is-selected):hover\n  img {\n  filter: brightness(150%) grayscale(100%) !important;\n  -webkit-filter: brightness(150%) grayscale(100%) !important;\n}\n\n.sa-agent-toggle-tab.vscode-tab:focus-visible,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab:focus-visible {\n  outline: 2px solid var(--looks-secondary);\n  outline-offset: -2px;\n}\n\n/* VSCode 布局下按钮激活/选中状态：背景变白，左侧呈现主题强调色指示条 */\n.sa-agent-toggle-tab.vscode-tab.sa-agent-toggle-active,\n.sa-agent-toggle-tab.vscode-tab.is-selected,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab.sa-agent-toggle-active,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab.is-selected {\n  background-color: var(--ui-white) !important;\n  box-shadow: inset 3px 0px 0px 0px var(--looks-secondary) !important;\n}\n\n/* 激活状态下图标恢复主题色（移除灰度，展现饱和度） */\n.sa-agent-toggle-tab.vscode-tab.sa-agent-toggle-active .sa-agent-toggle-icon,\n.sa-agent-toggle-tab.vscode-tab.sa-agent-toggle-active img,\n.sa-agent-toggle-tab.vscode-tab.is-selected .sa-agent-toggle-icon,\n.sa-agent-toggle-tab.vscode-tab.is-selected img,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab.sa-agent-toggle-active .sa-agent-toggle-icon,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab.sa-agent-toggle-active img,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab.is-selected .sa-agent-toggle-icon,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab.is-selected img {\n  filter: grayscale(0%) !important;\n  -webkit-filter: grayscale(0%) !important;\n}\n\n.sa-agent-settings-panel {\n  display: none;\n  flex: 1;\n  flex-direction: column;\n  min-height: 0;\n  overflow-y: auto;\n  box-sizing: border-box;\n  padding: 10px 12px 12px;\n  color: var(--text-primary);\n  background: var(--ui-white);\n}\n\n.sa-agent-settings-header {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  flex-shrink: 0;\n  padding-bottom: 8px;\n  margin-bottom: 12px;\n  border-bottom: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-settings-back {\n  box-sizing: border-box;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 24px;\n  height: 24px;\n  min-width: 24px;\n  padding: 0;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  transition: all 0.15s ease;\n}\n\n.sa-agent-settings-back:hover {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-settings-back:active {\n  transform: scale(0.95);\n}\n\n.sa-agent-settings-back-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\n.sa-agent-settings-back:hover .sa-agent-settings-back-icon {\n  filter: none !important;\n}\n\n.sa-agent-settings-title {\n  font-size: 13px;\n  font-weight: bold;\n}\n\n.addons-bottom-panel .sa-agent-settings-panel {\n  width: 100%;\n  max-width: 960px;\n  align-self: center;\n}\n\n.addons-side-bar .sa-agent-settings-panel {\n  padding: 8px;\n}\n\n.sa-agent-settings {\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n}\n\n.sa-agent-settings-field {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n}\n\n.sa-agent-settings-field-toggle {\n  flex-direction: row;\n  align-items: center;\n  justify-content: space-between;\n  gap: 12px;\n  cursor: pointer;\n}\n\n.sa-agent-settings-label {\n  font-size: 12px;\n  font-weight: bold;\n  color: var(--text-primary);\n}\n\n.sa-agent-all-conversations {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  max-height: 180px;\n  overflow-y: auto;\n  padding: 4px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  background: var(--ui-white);\n}\n\n.sa-agent-all-conversation {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  padding: 4px 6px;\n  border-radius: 4px;\n}\n\n.sa-agent-all-conversation-current {\n  background: rgba(76, 151, 255, 0.12);\n}\n\n.sa-agent-all-conversation-main {\n  display: flex;\n  flex-direction: column;\n  min-width: 0;\n  flex: 1;\n}\n\n.sa-agent-all-conversation-title {\n  font-size: 12px;\n  color: var(--text-primary);\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n}\n\n.sa-agent-all-conversation-meta {\n  font-size: 10px;\n  color: var(--text-primary);\n  opacity: 0.6;\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n}\n\n.sa-agent-all-conversation-delete {\n  flex: 0 0 auto;\n}\n\n.sa-agent-all-conversation-icon {\n  width: 12px;\n  height: 12px;\n}\n\n.sa-agent-settings-input {\n  box-sizing: border-box;\n  width: 100%;\n  min-height: 32px;\n  padding: 6px 8px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  outline: none;\n  color: var(--text-primary);\n  background: var(--ui-white);\n  font-family: inherit;\n  font-size: 12px;\n  transition: none;\n}\n\n.sa-agent-settings-input:focus {\n  border-color: var(--looks-secondary);\n}\n\n.sa-agent-settings-checkbox {\n  flex-shrink: 0;\n  width: 16px;\n  height: 16px;\n  margin: 2px 0;\n  align-self: flex-start;\n  cursor: pointer;\n}\n\n.sa-agent-settings-textarea {\n  min-height: 100px;\n  resize: vertical;\n  font-family: 'Courier New', monospace;\n}\n\n.sa-agent-settings-select {\n  height: auto;\n  min-height: 28px;\n  padding: 4px 6px;\n  cursor: pointer;\n}\n\n.sa-agent-settings-note {\n  font-size: 11px;\n  line-height: 1.4;\n  opacity: 0.7;\n}\n\n.sa-agent-settings-hint {\n  font-size: 11px;\n  line-height: 1.4;\n  opacity: 0.7;\n  overflow-wrap: anywhere;\n}\n\n.sa-agent-settings-request-json {\n  box-sizing: border-box;\n  max-height: 260px;\n  margin: 0;\n  padding: 8px;\n  overflow: auto;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  background: rgba(0, 0, 0, 0.08);\n  color: var(--text-primary);\n  font-family: 'Courier New', monospace;\n  font-size: 11px;\n  line-height: 1.5;\n  white-space: pre;\n}\n\n.sa-agent-settings-error {\n  color: #d93025;\n  font-size: 12px;\n}\n\n.sa-agent-settings-buttons {\n  display: flex;\n  justify-content: flex-end;\n  gap: 8px;\n  padding-top: 4px;\n}\n\n/* 内部滚动条统一规范：细长矩形（无圆角，现代 IDE 极简风格） */\n.sa-agent-container *::-webkit-scrollbar,\n.sa-agent-messages::-webkit-scrollbar,\n.sa-agent-settings-panel::-webkit-scrollbar,\n.sa-agent-conversation-list::-webkit-scrollbar,\n.sa-agent-session-panel::-webkit-scrollbar {\n  width: 4px !important;\n  height: 4px !important;\n}\n\n.sa-agent-container *::-webkit-scrollbar-track,\n.sa-agent-messages::-webkit-scrollbar-track,\n.sa-agent-settings-panel::-webkit-scrollbar-track,\n.sa-agent-conversation-list::-webkit-scrollbar-track,\n.sa-agent-session-panel::-webkit-scrollbar-track {\n  background: transparent !important;\n}\n\n.sa-agent-container *::-webkit-scrollbar-thumb,\n.sa-agent-messages::-webkit-scrollbar-thumb,\n.sa-agent-settings-panel::-webkit-scrollbar-thumb,\n.sa-agent-conversation-list::-webkit-scrollbar-thumb,\n.sa-agent-session-panel::-webkit-scrollbar-thumb {\n  border-radius: 0 !important;\n  background: rgba(128, 128, 128, 0.35) !important;\n  transition: background 0.15s ease;\n}\n\n.sa-agent-container *::-webkit-scrollbar-thumb:hover,\n.sa-agent-messages::-webkit-scrollbar-thumb:hover,\n.sa-agent-settings-panel::-webkit-scrollbar-thumb:hover,\n.sa-agent-conversation-list::-webkit-scrollbar-thumb:hover,\n.sa-agent-session-panel::-webkit-scrollbar-thumb:hover {\n  background: rgba(128, 128, 128, 0.6) !important;\n}\n\n.sa-agent-container *::-webkit-scrollbar-corner {\n  background: transparent !important;\n}\n\n.sa-agent-container,\n.sa-agent-container * {\n  scrollbar-width: thin;\n  scrollbar-color: rgba(128, 128, 128, 0.35) transparent;\n}\n\n.sa-agent-md-table-wrap {\n  max-width: 100%;\n  margin: 8px 0;\n  overflow-x: auto;\n  -webkit-overflow-scrolling: touch;\n}\n\n.sa-agent-md-table {\n  width: max-content;\n  min-width: 100%;\n  border-collapse: collapse;\n  font-size: 12px;\n  line-height: 1.5;\n}\n\n.sa-agent-md-table th,\n.sa-agent-md-table td {\n  padding: 4px 8px;\n  border: 1px solid var(--ui-black-transparent);\n  text-align: left;\n  vertical-align: top;\n}\n\n.sa-agent-md-table th {\n  font-weight: bold;\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-md-table tr:nth-child(even) td {\n  background: rgba(0, 0, 0, 0.04);\n}\n\n.sa-agent-md-table pre,\n.sa-agent-md-table code {\n  white-space: pre-wrap;\n}\n\n.sa-agent-md-task {\n  width: 14px;\n  height: 14px;\n  margin: 0 6px 0 0;\n  vertical-align: middle;\n  cursor: default;\n  accent-color: var(--looks-secondary);\n}\n\n.sa-agent-md-image {\n  display: inline-block;\n  padding: 1px 6px;\n  border: 1px dashed var(--ui-black-transparent);\n  border-radius: 3px;\n  font-size: 12px;\n  opacity: 0.85;\n}\n\n/* Scrathon converter & debug window (standalone, draggable) */\n.sa-agent-scrathon-window {\n  position: fixed;\n  top: 90px;\n  left: 90px;\n  display: none;\n  flex-direction: column;\n  width: 560px;\n  height: 480px;\n  min-width: 360px;\n  min-height: 280px;\n  box-sizing: border-box;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 8px;\n  background: var(--ui-white);\n  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);\n  color: var(--text-primary);\n  z-index: 1000;\n  overflow: hidden;\n  resize: both;\n}\n\n.sa-agent-scrathon-header {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-shrink: 0;\n  padding: 8px 12px;\n  border-bottom: 1px solid var(--ui-black-transparent);\n  background: var(--ui-primary-transparent);\n  cursor: move;\n  user-select: none;\n}\n\n.sa-agent-scrathon-title {\n  font-size: 13px;\n  font-weight: bold;\n}\n\n.sa-agent-scrathon-close {\n  border: none;\n  background: none;\n  color: inherit;\n  font-size: 20px;\n  line-height: 1;\n  padding: 0 4px;\n  cursor: pointer;\n}\n\n.sa-agent-scrathon-body {\n  display: flex;\n  flex: 1;\n  flex-direction: column;\n  gap: 8px;\n  min-height: 0;\n  padding: 10px;\n}\n\n.sa-agent-scrathon-toolbar {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  flex-shrink: 0;\n  flex-wrap: wrap;\n}\n\n.sa-agent-scrathon-target-group {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  min-width: 180px;\n}\n\n.sa-agent-scrathon-label {\n  font-size: 12px;\n  font-weight: bold;\n  white-space: nowrap;\n}\n\n.sa-agent-scrathon-select {\n  flex: 1;\n  min-height: 28px;\n  padding: 4px 6px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  background: var(--ui-white);\n  color: var(--text-primary);\n  font-size: 12px;\n}\n\n.sa-agent-scrathon-buttons {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  flex-shrink: 0;\n  flex-wrap: wrap;\n}\n\n.sa-agent-scrathon-editor-header {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  padding: 2px 2px;\n  font-size: 11px;\n}\n\n.sa-agent-scrathon-panel-actions {\n  display: flex;\n  align-items: center;\n  gap: 4px;\n}\n\n.sa-agent-scrathon-panel-btn {\n  border: 1px solid var(--ui-black-transparent);\n  background: var(--ui-white);\n  border-radius: 4px;\n  font-size: 11px;\n  padding: 2px 6px;\n  cursor: pointer;\n  color: var(--text-primary);\n  line-height: 1.2;\n}\n\n.sa-agent-scrathon-panel-btn:hover {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-scrathon-code {\n  flex: 1;\n  min-height: 0;\n  box-sizing: border-box;\n  width: 100%;\n  padding: 8px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  outline: none;\n  resize: none;\n  background: var(--ui-white);\n  color: var(--text-primary);\n  font-family: 'Courier New', monospace;\n  font-size: 12px;\n  line-height: 1.5;\n  white-space: pre;\n  overflow: auto;\n  tab-size: 4;\n}\n\n.sa-agent-scrathon-code:focus {\n  border-color: var(--looks-secondary);\n}\n\n.sa-agent-scrathon-status {\n  flex-shrink: 0;\n  max-height: 90px;\n  margin: 0;\n  padding: 4px 6px;\n  border-radius: 4px;\n  background: rgba(0, 0, 0, 0.03);\n  overflow: auto;\n  font-family: 'Courier New', monospace;\n  font-size: 11px;\n  line-height: 1.4;\n  white-space: pre-wrap;\n  color: var(--text-primary);\n}\n\n.sa-agent-scrathon-status-error {\n  color: #d93025;\n  background: rgba(217, 48, 37, 0.08);\n}\n\n.sa-agent-scrathon-status-success {\n  color: #0d8050;\n  background: rgba(13, 128, 80, 0.08);\n}\n\n.sa-agent-scrathon-window ::-webkit-scrollbar {\n  width: 8px;\n  height: 8px;\n}\n\n.sa-agent-scrathon-window ::-webkit-scrollbar-thumb {\n  border-radius: 0;\n  background: rgba(128, 128, 128, 0.35);\n}\n\n.sa-agent-scrathon-window ::-webkit-scrollbar-thumb:hover {\n  background: rgba(128, 128, 128, 0.6);\n}\n\n/* --- Context dial ------------------------------------------------------- */\n.sa-agent-context-dial {\n  position: relative;\n  display: inline-flex;\n  align-items: center;\n}\n\n.sa-agent-dial-trigger {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 24px;\n  height: 24px;\n  min-width: 24px;\n  padding: 0;\n  border: 1px solid transparent;\n  border-radius: 50%;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  transition: background 0.15s ease, border-color 0.15s ease;\n}\n\n.sa-agent-dial-trigger:hover,\n.sa-agent-dial-open .sa-agent-dial-trigger {\n  border-color: var(--ui-black-transparent);\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-dial-ring {\n  width: 18px;\n  height: 18px;\n  flex-shrink: 0;\n  transform: rotate(-90deg);\n}\n\n.sa-agent-dial-track {\n  stroke: rgba(128, 128, 128, 0.25);\n}\n\n.sa-agent-dial-value {\n  transition: stroke-dashoffset 0.35s ease, stroke 0.2s ease;\n}\n\n.sa-agent-dial-is-ok .sa-agent-dial-value {\n  stroke: #12b886;\n}\n\n.sa-agent-dial-is-warn .sa-agent-dial-value {\n  stroke: #f59f00;\n}\n\n.sa-agent-dial-is-danger .sa-agent-dial-value {\n  stroke: #f03e3e;\n}\n\n/* Popover ---------------------------------------------------------------- */\n.sa-agent-dial-popover {\n  position: fixed;\n  z-index: 60;\n  box-sizing: border-box;\n  width: 264px;\n  max-width: calc(100vw - 16px);\n  max-height: min(420px, calc(100vh - 24px));\n  overflow-y: auto;\n  padding: 12px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 10px;\n  background: var(--ui-white);\n  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);\n  color: var(--text-primary);\n}\n\n.sa-agent-dial-popover[hidden] {\n  display: none;\n}\n\n.sa-agent-dial-popover-header {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  margin-bottom: 8px;\n}\n\n.sa-agent-dial-popover-title {\n  font-size: 12px;\n  font-weight: bold;\n}\n\n.sa-agent-dial-close {\n  width: 20px;\n  height: 20px;\n  padding: 0;\n  border: none;\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  font-size: 16px;\n  line-height: 1;\n  cursor: pointer;\n  opacity: 0.6;\n}\n\n.sa-agent-dial-close:hover {\n  background: var(--ui-primary-transparent);\n  opacity: 1;\n}\n\n.sa-agent-dial-summary {\n  display: flex;\n  align-items: baseline;\n  gap: 6px;\n}\n\n.sa-agent-dial-summary-percent {\n  font-size: 20px;\n  font-weight: bold;\n  font-variant-numeric: tabular-nums;\n}\n\n.sa-agent-dial-summary-used {\n  font-size: 11px;\n  opacity: 0.7;\n  font-variant-numeric: tabular-nums;\n}\n\n.sa-agent-dial-source {\n  margin-top: 2px;\n  font-size: 10px;\n  opacity: 0.55;\n}\n\n.sa-agent-dial-bar {\n  display: flex;\n  gap: 2px;\n  height: 6px;\n  margin: 10px 0 8px;\n  border-radius: 3px;\n  overflow: hidden;\n  background: rgba(128, 128, 128, 0.2);\n}\n\n.sa-agent-dial-bar-segment {\n  flex-basis: 0;\n  height: 100%;\n  transition: flex-grow 0.35s ease;\n}\n\n.sa-agent-dial-bar-system {\n  background: #845ef7;\n}\n\n.sa-agent-dial-bar-tools {\n  background: #12b886;\n}\n\n.sa-agent-dial-bar-messages {\n  background: #f59f00;\n}\n\n.sa-agent-dial-legend {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n}\n\n.sa-agent-dial-legend-row {\n  display: grid;\n  grid-template-columns: 8px 1fr auto;\n  align-items: center;\n  gap: 6px;\n  font-size: 11px;\n}\n\n.sa-agent-dial-legend-dot {\n  width: 8px;\n  height: 8px;\n  border-radius: 50%;\n}\n\n.sa-agent-dial-legend-name {\n  opacity: 0.8;\n}\n\n.sa-agent-dial-legend-value {\n  opacity: 0.7;\n  font-variant-numeric: tabular-nums;\n}\n\n/* Effort slider ---------------------------------------------------------- */\n.sa-agent-dial-effort-block {\n  margin-top: 10px;\n  padding-top: 10px;\n  border-top: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-dial-effort-title {\n  margin-bottom: 8px;\n  font-size: 12px;\n  font-weight: bold;\n  text-align: center;\n}\n\n.sa-agent-dial-slider-track {\n  position: relative;\n  width: 100%;\n  height: 20px;\n  border-radius: 999px;\n  overflow: hidden;\n  background: rgba(128, 128, 128, 0.22);\n}\n\n/* The fill swallows the knob and runs 4px past its right edge:\n   4px inset + 12px thumb + 4px overhang, then the travel range. */\n.sa-agent-dial-slider-fill {\n  position: absolute;\n  top: 0;\n  bottom: 0;\n  left: 0;\n  width: calc(20px + (100% - 20px) * var(--sa-agent-slider-value, 0));\n  border-radius: 999px;\n  background: var(--sa-agent-slider-color, #12b886);\n  pointer-events: none;\n}\n\n.sa-agent-dial-slider {\n  -webkit-appearance: none;\n  appearance: none;\n  position: absolute;\n  top: 0;\n  /* Horizontal inset so the thumb never touches the rounded ends. Inset via\n     the box model because range inputs handle padding inconsistently. */\n  left: 4px;\n  box-sizing: border-box;\n  width: calc(100% - 8px);\n  height: 20px;\n  margin: 0;\n  padding: 0;\n  border: none;\n  border-radius: 999px;\n  background: transparent;\n  cursor: pointer;\n}\n\n.sa-agent-dial-slider:focus {\n  outline: none;\n}\n\n.sa-agent-dial-slider::-webkit-slider-runnable-track {\n  height: 20px;\n  border-radius: 999px;\n  background: transparent;\n}\n\n.sa-agent-dial-slider::-webkit-slider-thumb {\n  -webkit-appearance: none;\n  appearance: none;\n  width: 12px;\n  height: 12px;\n  margin-top: 4px;\n  border: none;\n  border-radius: 50%;\n  background: #ffffff;\n  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);\n  cursor: grab;\n  transition: box-shadow 0.2s ease;\n}\n\n.sa-agent-dial-slider::-moz-range-track {\n  height: 20px;\n  border-radius: 999px;\n  background: transparent;\n}\n\n.sa-agent-dial-slider::-moz-range-thumb {\n  width: 12px;\n  height: 12px;\n  border: none;\n  border-radius: 50%;\n  background: #ffffff;\n  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);\n  cursor: grab;\n}\n\n/* Maximum effort glows so the strongest setting is unmistakable. */\n.sa-agent-dial-slider[data-effort='max']::-webkit-slider-thumb {\n  box-shadow:\n    0 0 0 3px rgba(132, 94, 247, 0.28),\n    0 1px 2px rgba(0, 0, 0, 0.4);\n}\n\n.sa-agent-dial-slider[data-effort='max']::-moz-range-thumb {\n  box-shadow:\n    0 0 0 3px rgba(132, 94, 247, 0.28),\n    0 1px 2px rgba(0, 0, 0, 0.4);\n}\n\n.sa-agent-dial-slider:active::-webkit-slider-thumb {\n  cursor: grabbing;\n}\n\n.sa-agent-dial-ticks {\n  display: flex;\n  justify-content: space-between;\n  margin-top: 6px;\n  font-size: 10px;\n}\n\n.sa-agent-dial-tick {\n  opacity: 0.55;\n  transition: color 0.2s ease, opacity 0.2s ease;\n}\n\n.sa-agent-dial-tick-active {\n  color: var(--sa-agent-slider-color, #12b886);\n  font-weight: bold;\n  opacity: 1;\n}\n\n/* --- Settings sections -------------------------------------------------- */\n.sa-agent-settings-section {\n  display: flex;\n  flex-direction: column;\n  gap: 10px;\n  padding-top: 14px;\n  border-top: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-settings-section:first-child {\n  padding-top: 0;\n  border-top: none;\n}\n\n.sa-agent-settings-section-title {\n  font-size: 12px;\n  font-weight: bold;\n  letter-spacing: 0.02em;\n  opacity: 0.9;\n}\n\n.sa-agent-settings-grid {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);\n  gap: 10px;\n}\n\n.addons-side-bar .sa-agent-settings-grid {\n  grid-template-columns: minmax(0, 1fr);\n}\n\n.sa-agent-settings-details {\n  box-sizing: border-box;\n  padding: 8px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 6px;\n}\n\n.sa-agent-settings-details-summary {\n  font-size: 12px;\n  font-weight: bold;\n  cursor: pointer;\n  user-select: none;\n}\n\n.sa-agent-settings-details .sa-agent-settings-hint {\n  margin-top: 6px;\n}\n\n.sa-agent-settings-details .sa-agent-settings-request-json {\n  max-height: 220px;\n  margin-top: 8px;\n}\n"],"sourceRoot":""}]);
 // Exports
 module.exports = ___CSS_LOADER_EXPORT___;
 
