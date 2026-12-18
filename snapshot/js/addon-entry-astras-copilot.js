@@ -427,7 +427,8 @@ const INPUT_SHADOW = {
   TIMES: 'math_whole_number',
   STEPS: 'math_number',
   DEGREES: 'math_number',
-  DURATION: 'math_number',
+  // control_wait declares a positive-number shadow in scratch-blocks.
+  DURATION: 'math_positive_number',
   SECS: 'math_number',
   X: 'math_number',
   Y: 'math_number',
@@ -1111,11 +1112,12 @@ const applyToolCallDelta = (calls, toolCall) => {
  * @param {object} usage Token usage.
  * @returns {object} Normalized message.
  */
-const normalizeAssistantMessage = (message, usage) => ({
+const normalizeAssistantMessage = (message, usage, finishReason) => ({
   content: normalizeContent(message && message.content),
   reasoning: normalizeContent(message && (message.reasoning_content || message.reasoning)),
   toolCalls: normalizeToolCalls(message && message.tool_calls),
-  usage: usage || null
+  usage: usage || null,
+  finishReason: finishReason || null
 });
 
 /**
@@ -1179,7 +1181,7 @@ const readStreamingResponse = async (response, onDelta, onReasoning, idleTimeout
     }
     const choice = data && Array.isArray(data.choices) ? data.choices[0] : null;
     if (!choice || !choice.message) throw new Error('The API returned no assistant message.');
-    return normalizeAssistantMessage(choice.message, data.usage);
+    return normalizeAssistantMessage(choice.message, data.usage, choice.finish_reason);
   }
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
@@ -1187,7 +1189,8 @@ const readStreamingResponse = async (response, onDelta, onReasoning, idleTimeout
     content: '',
     reasoning: '',
     toolCalls: [],
-    usage: null
+    usage: null,
+    finishReason: null
   };
   let buffer = '';
   let raw = '';
@@ -1235,6 +1238,7 @@ const readStreamingResponse = async (response, onDelta, onReasoning, idleTimeout
     }
     if (data && data.usage) state.usage = data.usage;
     const choice = data && Array.isArray(data.choices) ? data.choices[0] : null;
+    if (choice && choice.finish_reason) state.finishReason = choice.finish_reason;
     const delta = choice && choice.delta;
     if (!delta) return;
     const reasoning = normalizeContent(delta.reasoning_content || delta.reasoning);
@@ -1298,14 +1302,15 @@ const readStreamingResponse = async (response, onDelta, onReasoning, idleTimeout
         throw apiError;
       }
       const choice = data && Array.isArray(data.choices) ? data.choices[0] : null;
-      if (choice && choice.message) return normalizeAssistantMessage(choice.message, data.usage);
+      if (choice && choice.message) return normalizeAssistantMessage(choice.message, data.usage, choice.finish_reason);
       throw new Error('The API returned an empty stream.');
     }
     return {
       content: state.content,
       reasoning: state.reasoning,
       toolCalls: normalizeToolCalls(state.toolCalls),
-      usage: state.usage
+      usage: state.usage,
+      finishReason: state.finishReason
     };
   } finally {
     clearIdleTimer();
@@ -1326,6 +1331,8 @@ const isRetryableError = error => {
   if (!error) return false;
   // User explicitly aborted the request
   if (error.name === 'AbortError') return false;
+  // Deterministic outcomes: retrying spends tokens for the same result.
+  if (error.code === 'MAX_TOKENS' || error.code === 'EMPTY_RESPONSE') return false;
   if (Number.isInteger(error.status)) {
     // HTTP status: only transient conditions are retried.
     if (error.status >= 400) return RETRYABLE_STATUSES.has(error.status);
@@ -1356,9 +1363,11 @@ const buildRequestBody = _ref3 => {
     model: config.model,
     messages,
     temperature: Number.isFinite(Number(config.temperature)) ? Number(config.temperature) : 0.2,
-    max_tokens: Math.max(1, Math.min(32000, Number(config.maxTokens) || 3000)),
     stream: wantsStream
   };
+  // 0 means unlimited: leave the field out and let the server pick its default.
+  const maxTokens = Math.round(Number(config.maxTokens));
+  if (Number.isFinite(maxTokens) && maxTokens > 0) body.max_tokens = maxTokens;
   if (config.reasoningEffort && config.reasoningEffort !== 'default') {
     body.reasoning_effort = config.reasoningEffort;
   }
@@ -1366,6 +1375,10 @@ const buildRequestBody = _ref3 => {
     body.tools = tools;
     body.tool_choice = 'auto';
   }
+  // OpenAI-compatible servers only report usage on streams when asked.
+  if (wantsStream) body.stream_options = {
+    include_usage: true
+  };
   return body;
 };
 
@@ -1422,17 +1435,23 @@ const attemptRequest = async _ref4 => {
     }
     const choice = data && Array.isArray(data.choices) ? data.choices[0] : null;
     if (!choice || !choice.message) throw new Error('The API returned no assistant message.');
-    result = normalizeAssistantMessage(choice.message, data.usage);
+    result = normalizeAssistantMessage(choice.message, data.usage, choice.finish_reason);
   } else {
     const idleTimeoutMs = Math.max(0, Number(config.streamIdleTimeoutMs) || 30000);
     result = await readStreamingResponse(response, onDelta, onReasoning, idleTimeoutMs);
   }
 
-  // Treat empty assistant responses (no tool calls and no text content) as retryable errors
+  // Treat empty assistant responses as errors, but tell truncation apart from a
+  // genuinely empty reply: retrying a max_tokens cut just burns tokens again.
   const hasToolCalls = Array.isArray(result.toolCalls) && result.toolCalls.length > 0;
   const hasContent = typeof result.content === 'string' && result.content.trim().length > 0;
   if (!hasToolCalls && !hasContent) {
-    throw new Error('The model returned an empty response.');
+    const truncated = result.finishReason === 'length';
+    const error = new Error(truncated ? 'The reply was cut off by max_tokens before any text was produced. Raise "Max tokens" in the settings.' : 'The model returned an empty response.');
+    error.code = truncated ? 'MAX_TOKENS' : 'EMPTY_RESPONSE';
+    error.status = 0;
+    error.finishReason = result.finishReason || null;
+    throw error;
   }
   return result;
 };
@@ -1523,14 +1542,18 @@ __webpack_require__.r(__webpack_exports__);
 /* harmony export */   DEFAULT_MODELS: () => (/* binding */ DEFAULT_MODELS),
 /* harmony export */   LEGACY_CONFIG_KEYS: () => (/* binding */ LEGACY_CONFIG_KEYS),
 /* harmony export */   MAX_ALLOWED_CONTEXT_WINDOW: () => (/* binding */ MAX_ALLOWED_CONTEXT_WINDOW),
+/* harmony export */   MAX_ALLOWED_MAX_TOKENS: () => (/* binding */ MAX_ALLOWED_MAX_TOKENS),
 /* harmony export */   MAX_ALLOWED_STEPS: () => (/* binding */ MAX_ALLOWED_STEPS),
+/* harmony export */   MAX_TOKENS_PRESETS: () => (/* binding */ MAX_TOKENS_PRESETS),
 /* harmony export */   REASONING_EFFORTS: () => (/* binding */ REASONING_EFFORTS),
 /* harmony export */   buildApiEndpoint: () => (/* binding */ buildApiEndpoint),
 /* harmony export */   clampNumber: () => (/* binding */ clampNumber),
 /* harmony export */   getApiBaseUrl: () => (/* binding */ getApiBaseUrl),
 /* harmony export */   loadConfig: () => (/* binding */ loadConfig),
 /* harmony export */   normalizeConfig: () => (/* binding */ normalizeConfig),
-/* harmony export */   saveConfig: () => (/* binding */ saveConfig)
+/* harmony export */   normalizeMaxTokens: () => (/* binding */ normalizeMaxTokens),
+/* harmony export */   saveConfig: () => (/* binding */ saveConfig),
+/* harmony export */   suggestContextWindow: () => (/* binding */ suggestContextWindow)
 /* harmony export */ });
 /**
  * Astra Copilot agent configuration.
@@ -1554,6 +1577,29 @@ const MAX_ALLOWED_STEPS = 200;
 /** Assumed context window, used by the usage dial. Editable in settings. */
 const DEFAULT_CONTEXT_WINDOW = 128000;
 const MAX_ALLOWED_CONTEXT_WINDOW = 2000000;
+
+/**
+ * Output-token presets offered in the settings dropdown.
+ * `0` means "no limit": the field is left out of the request and the server
+ * picks its own default.
+ */
+const MAX_TOKENS_PRESETS = [0, 1000, 2000, 4000, 8000, 16000, 32000, 64000];
+const MAX_ALLOWED_MAX_TOKENS = 200000;
+
+/**
+ * Normalize a max-tokens value. Zero and negatives mean "unlimited".
+ * @param {*} value Raw value.
+ * @param {number} [fallback] Used when the input is empty or not a number.
+ * @returns {number} Normalized value, 0 for unlimited.
+ */
+const normalizeMaxTokens = function normalizeMaxTokens(value) {
+  let fallback = arguments.length > 1 && arguments[1] !== undefined ? arguments[1] : 3000;
+  if (value === '' || value === null || value === undefined) return fallback;
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return fallback;
+  if (parsed <= 0) return 0;
+  return Math.min(MAX_ALLOWED_MAX_TOKENS, Math.max(1, Math.round(parsed)));
+};
 const DEFAULT_CONFIG = {
   apiUrl: 'https://api.openai.com/v1/chat/completions',
   apiKey: '',
@@ -1567,7 +1613,7 @@ const DEFAULT_CONFIG = {
   maxSteps: DEFAULT_MAX_STEPS,
   contextWindow: DEFAULT_CONTEXT_WINDOW,
   reasoningEffort: 'default',
-  streamIdleTimeoutMs: 30000
+  streamIdleTimeoutMs: 90000
 };
 
 /**
@@ -1605,6 +1651,24 @@ const buildApiEndpoint = baseUrl => {
   if (/\/chat\/completions$/i.test(value)) return value;
   if (/\/v\d+[a-z0-9.]*$/i.test(value)) return "".concat(value, "/chat/completions");
   return "".concat(value, "/v1/chat/completions");
+};
+
+/**
+ * Guess the context window of a model family. Only used as a starting point:
+ * the user can always override it in the settings.
+ * @param {string} model Model name.
+ * @returns {number} Suggested context window in tokens.
+ */
+const suggestContextWindow = model => {
+  const name = String(model || '').trim();
+  if (!name) return DEFAULT_CONTEXT_WINDOW;
+  if (/^claude/i.test(name)) return 200000;
+  if (/^gemini/i.test(name)) return 1000000;
+  if (/^gpt-3\.5/i.test(name)) return 16385;
+  if (/^(gpt-4o|gpt-4\.1|gpt-4-turbo|o[134])/i.test(name)) return 128000;
+  if (/^deepseek/i.test(name)) return 128000;
+  if (/^(qwen|glm|kimi|moonshot|yi-)/i.test(name)) return 131072;
+  return DEFAULT_CONTEXT_WINDOW;
 };
 
 /**
@@ -2652,6 +2716,107 @@ const countScriptBlocks = (target, rootId) => {
 
 /***/ },
 
+/***/ "./src/addons/addons/astras-copilot/agent/layout.js"
+/*!**********************************************************!*\
+  !*** ./src/addons/addons/astras-copilot/agent/layout.js ***!
+  \**********************************************************/
+(__unused_webpack_module, __webpack_exports__, __webpack_require__) {
+
+"use strict";
+__webpack_require__.r(__webpack_exports__);
+/* harmony export */ __webpack_require__.d(__webpack_exports__, {
+/* harmony export */   packNewBlocks: () => (/* binding */ packNewBlocks)
+/* harmony export */ });
+/**
+ * Layout helper for freshly inserted scripts.
+ *
+ * `Blockly.Xml.domToWorkspace` drops new top blocks at the workspace origin,
+ * which lands on top of whatever is already there. This places them in a free
+ * column to the right of the existing scripts instead.
+ */
+
+const START_X = 40;
+const START_Y = 40;
+const GAP_X = 80;
+const GAP_Y = 60;
+
+/**
+ * Read a block's size, tolerating partial block implementations.
+ * @param {object} block Block.
+ * @returns {{width: number, height: number}} Size.
+ */
+const blockSize = block => {
+  if (!block || typeof block.getHeightWidth !== 'function') return {
+    width: 0,
+    height: 0
+  };
+  const size = block.getHeightWidth() || {};
+  return {
+    width: Number(size.width) || 0,
+    height: Number(size.height) || 0
+  };
+};
+
+/**
+ * Read a block's position on the workspace surface.
+ * @param {object} block Block.
+ * @returns {{x: number, y: number}} Position.
+ */
+const blockPosition = block => {
+  if (!block || typeof block.getRelativeToSurfaceXY !== 'function') return {
+    x: 0,
+    y: 0
+  };
+  const position = block.getRelativeToSurfaceXY() || {};
+  return {
+    x: Number(position.x) || 0,
+    y: Number(position.y) || 0
+  };
+};
+
+/**
+ * Move the given top blocks into a free column right of the existing scripts.
+ * @param {object} workspace Blockly workspace.
+ * @param {Array<string>} newIds IDs of the blocks that were just inserted.
+ * @returns {Array<{id: string, x: number, y: number}>} Final positions.
+ */
+const packNewBlocks = (workspace, newIds) => {
+  if (!workspace || !Array.isArray(newIds) || newIds.length === 0) return [];
+  const inserted = new Set(newIds);
+  const tops = typeof workspace.getTopBlocks === 'function' ? workspace.getTopBlocks(true) || [] : [];
+  let right = 0;
+  let hasExisting = false;
+  for (const block of tops) {
+    if (!block || inserted.has(block.id)) continue;
+    hasExisting = true;
+    const _blockSize = blockSize(block),
+      width = _blockSize.width;
+    const _blockPosition = blockPosition(block),
+      x = _blockPosition.x;
+    right = Math.max(right, x + width);
+  }
+  const startX = hasExisting ? right + GAP_X : START_X;
+  let y = START_Y;
+  const placed = [];
+  for (const id of newIds) {
+    const block = typeof workspace.getBlockById === 'function' ? workspace.getBlockById(id) : null;
+    if (!block) continue;
+    const _blockSize2 = blockSize(block),
+      height = _blockSize2.height;
+    const position = blockPosition(block);
+    if (typeof block.moveBy === 'function') block.moveBy(startX - position.x, y - position.y);
+    placed.push({
+      id,
+      x: startX,
+      y
+    });
+    y += height + GAP_Y;
+  }
+  return placed;
+};
+
+/***/ },
+
 /***/ "./src/addons/addons/astras-copilot/agent/loop.js"
 /*!********************************************************!*\
   !*** ./src/addons/addons/astras-copilot/agent/loop.js ***!
@@ -2664,8 +2829,10 @@ __webpack_require__.r(__webpack_exports__);
 /* harmony export */   MAX_CONTEXT_MESSAGES: () => (/* binding */ MAX_CONTEXT_MESSAGES),
 /* harmony export */   buildApiMessages: () => (/* binding */ buildApiMessages),
 /* harmony export */   buildRequestPreview: () => (/* binding */ buildRequestPreview),
+/* harmony export */   buildTraceDigest: () => (/* binding */ buildTraceDigest),
 /* harmony export */   getActiveTools: () => (/* binding */ getActiveTools),
-/* harmony export */   runAgent: () => (/* binding */ runAgent)
+/* harmony export */   runAgent: () => (/* binding */ runAgent),
+/* harmony export */   trimConversation: () => (/* binding */ trimConversation)
 /* harmony export */ });
 /* harmony import */ var _client_js__WEBPACK_IMPORTED_MODULE_0__ = __webpack_require__(/*! ./client.js */ "./src/addons/addons/astras-copilot/agent/client.js");
 /* harmony import */ var _dsl_js__WEBPACK_IMPORTED_MODULE_1__ = __webpack_require__(/*! ./dsl.js */ "./src/addons/addons/astras-copilot/agent/dsl.js");
@@ -2680,6 +2847,10 @@ __webpack_require__.r(__webpack_exports__);
 
 
 const MAX_CONTEXT_MESSAGES = 24;
+/** Rough characters per token for mixed English/Chinese text. */
+const CHARS_PER_TOKEN = 2;
+/** Share of the context window the conversation may use before trimming. */
+const CONTEXT_TRIM_RATIO = 0.6;
 const MAX_TOOL_RESULT_CHARS = 12000;
 /** The whole-project document is intentionally large; keep it readable. */
 const MAX_PROJECT_SOURCE_CHARS = 60000;
@@ -2764,25 +2935,122 @@ const throwIfAborted = signal => {
 };
 
 /**
+ * Keep the conversation inside the context budget without touching it on every
+ * turn.
+ *
+ * Trimming by message count used to slide the window on every send, which
+ * invalidated the provider's prefix cache from the first message onwards. Now
+ * the history is only cut when it no longer fits, and the cut always lands on a
+ * user message so the model never sees a dangling reply.
+ *
+ * @param {Array<object>} messages Chat messages.
+ * @param {object} [options] Options.
+ * @param {number} [options.contextWindow] Context window in tokens.
+ * @returns {Array<object>} Messages to send.
+ */
+const trimConversation = function trimConversation(messages) {
+  let _ref = arguments.length > 1 && arguments[1] !== undefined ? arguments[1] : {},
+    _ref$contextWindow = _ref.contextWindow,
+    contextWindow = _ref$contextWindow === void 0 ? 128000 : _ref$contextWindow;
+  if (!Array.isArray(messages) || messages.length === 0) return [];
+  const budget = Math.max(8000, Math.floor(Number(contextWindow) * CONTEXT_TRIM_RATIO * CHARS_PER_TOKEN));
+  const size = message => message && typeof message.content === 'string' ? message.content.length : 0;
+  let used = messages.reduce((sum, message) => sum + size(message), 0);
+  if (used <= budget) return messages.slice();
+  let start = 0;
+  while (start < messages.length - 1 && used > budget) {
+    used -= size(messages[start]);
+    start++;
+  }
+  while (start < messages.length - 1 && messages[start].role !== 'user') start++;
+  return messages.slice(start);
+};
+
+/** How many tool calls a digest lists before collapsing into "+N more". */
+const MAX_DIGEST_ITEMS = 8;
+const DIGEST_LABEL_LIMIT = 40;
+
+/**
+ * Build a compact record of the tool calls made in one run.
+ *
+ * Cross-turn memory: the chat history only stores user/assistant text, so the
+ * model has no idea what it inspected or changed last turn and happily re-reads
+ * the whole project. Storing this line with the assistant message fixes that
+ * for a few dozen tokens, and because it is persisted verbatim it keeps the
+ * request prefix stable (unlike injecting it at build time).
+ *
+ * @param {Array<object>} trace Tool trace entries.
+ * @returns {string} Digest line, or an empty string.
+ */
+const buildTraceDigest = trace => {
+  if (!Array.isArray(trace)) return '';
+  const items = [];
+  for (const entry of trace) {
+    if (!entry || !entry.name) continue;
+    const args = entry.args || {};
+    const selector = args.target || args.from;
+    const label = selector ? "".concat(entry.name, "(").concat(String(selector).slice(0, DIGEST_LABEL_LIMIT), ")") : entry.name;
+    if (entry.status === 'denied') items.push("".concat(label, " denied"));else if (entry.ok === false) items.push("".concat(label, " failed"));else items.push(label);
+  }
+  if (items.length === 0) return '';
+  const shown = items.slice(0, MAX_DIGEST_ITEMS);
+  const rest = items.length - shown.length;
+  return "[tools] ".concat(shown.join('; ')).concat(rest > 0 ? "; +".concat(rest, " more") : '');
+};
+
+/**
  * Build the system + conversation messages sent to the model.
  * @param {object} options Options.
  * @param {Array<object>} options.messages Chat history.
  * @param {boolean} [options.writeEnabled] Whether edit tools are available.
+ * @param {object} [options.currentTarget] Sprite the user is editing.
+ * @param {number} [options.contextWindow] Context window in tokens.
  * @returns {Array<object>} API messages.
  */
-const buildApiMessages = _ref => {
-  let messages = _ref.messages,
-    _ref$writeEnabled = _ref.writeEnabled,
-    writeEnabled = _ref$writeEnabled === void 0 ? false : _ref$writeEnabled;
+const buildApiMessages = _ref2 => {
+  let messages = _ref2.messages,
+    _ref2$writeEnabled = _ref2.writeEnabled,
+    writeEnabled = _ref2$writeEnabled === void 0 ? false : _ref2$writeEnabled,
+    _ref2$currentTarget = _ref2.currentTarget,
+    currentTarget = _ref2$currentTarget === void 0 ? null : _ref2$currentTarget,
+    contextWindow = _ref2.contextWindow;
+  // The system prompt stays byte-identical across requests so the provider's
+  // prefix cache keeps hitting. Anything volatile (the sprite being edited) is
+  // attached to the newest user message instead.
+  const history = trimConversation(messages.filter(message => message && (message.role === 'user' || message.role === 'assistant') && typeof message.content === 'string' && message.content.trim().length > 0).map(message => ({
+    role: message.role,
+    content: message.role === 'assistant' && message.digest ? "".concat(message.content, "\n\n").concat(message.digest) : message.content
+  })), {
+    contextWindow
+  });
+  const system = (0,_prompt_js__WEBPACK_IMPORTED_MODULE_2__.buildSystemPrompt)({
+    writeEnabled
+  });
+  if (!currentTarget || !currentTarget.name) {
+    return [{
+      role: 'system',
+      content: system
+    }, ...history];
+  }
+  // Volatile context goes on the newest user message, which is new anyway.
+  const hint = currentTarget.isStage ? '[editor] The user is currently looking at the stage.' : "[editor] The user is currently looking at sprite \"".concat(currentTarget.name, "\".");
+  if (history.length === 0) {
+    return [{
+      role: 'system',
+      content: system
+    }, {
+      role: 'user',
+      content: hint
+    }];
+  }
+  const last = history[history.length - 1];
   return [{
     role: 'system',
-    content: (0,_prompt_js__WEBPACK_IMPORTED_MODULE_2__.buildSystemPrompt)({
-      writeEnabled
-    })
-  }, ...messages.filter(message => message && (message.role === 'user' || message.role === 'assistant') && typeof message.content === 'string' && message.content.trim().length > 0).slice(-MAX_CONTEXT_MESSAGES).map(message => ({
-    role: message.role,
-    content: message.content
-  }))];
+    content: system
+  }, ...history.slice(0, -1), {
+    role: last.role,
+    content: "".concat(last.content, "\n\n").concat(hint)
+  }];
 };
 
 /**
@@ -2805,16 +3073,20 @@ const getActiveTools = function getActiveTools() {
  * @param {boolean} [options.writeEnabled] Whether edit tools are available.
  * @returns {object} Request body.
  */
-const buildRequestPreview = _ref2 => {
-  let config = _ref2.config,
-    messages = _ref2.messages,
-    _ref2$writeEnabled = _ref2.writeEnabled,
-    writeEnabled = _ref2$writeEnabled === void 0 ? false : _ref2$writeEnabled;
+const buildRequestPreview = _ref3 => {
+  let config = _ref3.config,
+    messages = _ref3.messages,
+    _ref3$writeEnabled = _ref3.writeEnabled,
+    writeEnabled = _ref3$writeEnabled === void 0 ? false : _ref3$writeEnabled,
+    _ref3$currentTarget = _ref3.currentTarget,
+    currentTarget = _ref3$currentTarget === void 0 ? null : _ref3$currentTarget;
   return (0,_client_js__WEBPACK_IMPORTED_MODULE_0__.buildRequestBody)({
     config,
     messages: buildApiMessages({
       messages,
-      writeEnabled
+      writeEnabled,
+      currentTarget,
+      contextWindow: config.contextWindow
     }),
     tools: getActiveTools(writeEnabled)
   });
@@ -2831,25 +3103,35 @@ const buildRequestPreview = _ref2 => {
  * @param {Function} [options.requestApproval] Async approval callback.
  * @param {boolean} [options.writeEnabled] Whether edit tools are exposed.
  * @param {number} [options.maxSteps] Maximum tool steps.
+ * @param {?object} [options.currentTarget] Sprite the user is currently editing.
  * @returns {Promise<object>} Final result.
  */
-const runAgent = async _ref3 => {
-  let vm = _ref3.vm,
-    config = _ref3.config,
-    messages = _ref3.messages,
-    signal = _ref3.signal,
-    onEvent = _ref3.onEvent,
-    requestApproval = _ref3.requestApproval,
-    _ref3$writeEnabled = _ref3.writeEnabled,
-    writeEnabled = _ref3$writeEnabled === void 0 ? false : _ref3$writeEnabled,
-    _ref3$maxSteps = _ref3.maxSteps,
-    maxSteps = _ref3$maxSteps === void 0 ? 16 : _ref3$maxSteps;
+const runAgent = async _ref4 => {
+  let vm = _ref4.vm,
+    config = _ref4.config,
+    messages = _ref4.messages,
+    signal = _ref4.signal,
+    onEvent = _ref4.onEvent,
+    requestApproval = _ref4.requestApproval,
+    _ref4$writeEnabled = _ref4.writeEnabled,
+    writeEnabled = _ref4$writeEnabled === void 0 ? false : _ref4$writeEnabled,
+    _ref4$maxSteps = _ref4.maxSteps,
+    maxSteps = _ref4$maxSteps === void 0 ? 16 : _ref4$maxSteps,
+    _ref4$currentTarget = _ref4.currentTarget,
+    currentTarget = _ref4$currentTarget === void 0 ? null : _ref4$currentTarget;
   const tools = (0,_tools_js__WEBPACK_IMPORTED_MODULE_3__.createScratchTools)(vm);
   const activeTools = getActiveTools(writeEnabled);
   const apiMessages = buildApiMessages({
     messages,
-    writeEnabled
+    writeEnabled,
+    currentTarget,
+    contextWindow: config.contextWindow
   });
+
+  // Older turns may be dropped to fit the window. Report the count so the UI can
+  // say so: silent truncation made the agent look like it had forgotten.
+  const requestedHistory = messages.filter(message => message && (message.role === 'user' || message.role === 'assistant') && typeof message.content === 'string' && message.content.trim().length > 0).length;
+  const trimmedHistory = Math.max(0, requestedHistory - (apiMessages.length - 1));
   const stepLimit = resolveStepLimit(maxSteps);
   const trace = [];
   const lastUserMessage = [...messages].reverse().find(message => message && message.role === 'user');
@@ -2903,7 +3185,9 @@ const runAgent = async _ref3 => {
       return {
         content: wantsIds ? content : (0,_dsl_js__WEBPACK_IMPORTED_MODULE_1__.replaceInternalIds)(vm, content),
         usage: response.usage,
-        trace
+        trace,
+        digest: buildTraceDigest(trace),
+        trimmed: trimmedHistory
       };
     }
     const assistantMessage = {
@@ -2911,8 +3195,6 @@ const runAgent = async _ref3 => {
       content: response.content || null,
       tool_calls: response.toolCalls
     };
-    // Thinking-enabled providers may require their returned reasoning on tool continuations.
-    if (response.reasoning) assistantMessage.reasoning_content = response.reasoning;
     apiMessages.push(assistantMessage);
     for (const toolCall of response.toolCalls) {
       throwIfAborted(signal);
@@ -2940,6 +3222,15 @@ const runAgent = async _ref3 => {
           // Diff calculation is best effort and must not break the agent loop.
         }
       }
+      // Costume/sprite edits have no text diff; describe the change instead.
+      if (canRun && _tools_js__WEBPACK_IMPORTED_MODULE_3__.WRITE_TOOL_NAMES.includes(toolName)) {
+        try {
+          const change = (0,_tools_js__WEBPACK_IMPORTED_MODULE_3__.describePendingChange)(vm, toolName, args);
+          if (change) entry.change = change;
+        } catch (error) {
+          // Preview is best effort.
+        }
+      }
       trace.push(entry);
       const traceIndex = trace.length - 1;
       if (canRun) {
@@ -2949,6 +3240,7 @@ const runAgent = async _ref3 => {
           id: toolCall.id,
           args,
           diff: entry.diff,
+          change: entry.change,
           traceIndex
         });
         let approved = false;
@@ -2959,6 +3251,7 @@ const runAgent = async _ref3 => {
             id: toolCall.id,
             traceIndex,
             diff: entry.diff,
+            change: entry.change,
             signal
           }) : false;
         } catch (error) {
@@ -3092,7 +3385,9 @@ const runAgent = async _ref3 => {
       return {
         content: finalContent,
         usage: finalResponse.usage,
-        trace
+        trace,
+        digest: buildTraceDigest(trace),
+        trimmed: trimmedHistory
       };
     }
   } catch (error) {
@@ -3754,16 +4049,23 @@ __webpack_require__.r(__webpack_exports__);
  * after the user asks for it and approves the tool call.
  * @param {object} [options] Prompt options.
  * @param {boolean} [options.writeEnabled] Whether edit tools are available.
+ * @param {?object} [options.currentTarget] Sprite the user is currently editing.
  * @returns {string} System prompt.
  */
 const buildSystemPrompt = function buildSystemPrompt() {
   let _ref = arguments.length > 0 && arguments[0] !== undefined ? arguments[0] : {},
     _ref$writeEnabled = _ref.writeEnabled,
-    writeEnabled = _ref$writeEnabled === void 0 ? false : _ref$writeEnabled;
-  const lines = ['You are Astra Copilot, a coding copilot for Scratch 3 projects inside AstraEditor.', 'Your job is to help the user understand, debug, review, and improve the current Scratch project.', '', 'Tool policy:', '- Do not inspect the project automatically. Never read the project just because a conversation started.', '- Call a read-only tool only when the user asks you to inspect, explain, debug, review, compare, or modify project content, or when the answer genuinely cannot be given without project data.', '- For general Scratch questions, answer from your own knowledge without calling tools.', '- If the request is vague, ask a clarifying question instead of reading the whole project.', '- Use the narrowest and most suitable tool needed:', '  * Use get_project_summary when the user asks for high-level structure, sprite counts, global variables, or loaded extensions.', '  * Use list_targets to list all sprites and identify the currently selected sprite.', '  * Use get_target to view details of a specific sprite (costumes, sounds, local variables).', '  * Use get_project_scrathon to read the WHOLE project as one Scrathon document (every script of every sprite, each under a "### <scriptId> · <hat>" heading). This is the cheapest way to understand or review a project and it gives you the script ids needed for in-place edits.', '  * Use list_scripts to inspect the list of scripts and their hat blocks in a sprite.', '  * Use get_script to retrieve the complete code of a specific script, in both plain-English DSL and Scrathon.', '  * Use search_blocks to locate specific blocks by opcode, text, or variable.', '  * Use get_runtime_state when asked if the project is running or to check active thread execution.', '  * Use get_extension_source when the user asks how a loaded extension works to read its block metadata and source code.', '  * Use block_catalog to look up exact Scrathon DSL instruction names, hat decorators, and argument signatures.', '- Every tool call requires explicit user approval in the UI. If the user denies a call, do not retry it or work around the denial.', '- If a tool fails, explain the failure and ask how the user wants to proceed.', ''];
+    writeEnabled = _ref$writeEnabled === void 0 ? false : _ref$writeEnabled,
+    _ref$currentTarget = _ref.currentTarget,
+    currentTarget = _ref$currentTarget === void 0 ? null : _ref$currentTarget;
+  const lines = ['You are Astra Copilot, a coding copilot for Scratch 3 projects inside AstraEditor.', 'Your job is to help the user understand, debug, review, and improve the current Scratch project.', ''];
+  if (currentTarget && currentTarget.name) {
+    lines.push(currentTarget.isStage ? 'The user is currently looking at the stage. Backdrop, global-variable and stage-script requests apply to it.' : "The user is currently looking at sprite \"".concat(currentTarget.name, "\". Treat \"this sprite\", \"\u8FD9\u4E2A\u89D2\u8272\" and \"\u5F53\u524D\u89D2\u8272\" as that sprite, and prefer it when a request does not name a target."), '');
+  }
+  lines.push('Tool policy:', '- Do not inspect the project automatically. Never read the project just because a conversation started.', '- Call a read-only tool only when the user asks you to inspect, explain, debug, review, compare, or modify project content, or when the answer genuinely cannot be given without project data.', '- For general Scratch questions, answer from your own knowledge without calling tools.', '- If the request is vague, ask a clarifying question instead of reading the whole project.', '- Use the narrowest and most suitable tool needed:', '  * Use get_project_summary when the user asks for high-level structure, sprite counts, global variables, or loaded extensions.', '  * Use list_targets to list all sprites and identify the currently selected sprite.', '  * Use get_target to view details of a specific sprite (costumes, sounds, local variables).', '  * Use get_project_scrathon to read the WHOLE project as one Scrathon document (every script of every sprite, each under a "### <scriptId> · <hat>" heading). This is the cheapest way to understand or review a project and it gives you the script ids needed for in-place edits.', '  * Use list_scripts to inspect the list of scripts and their hat blocks in a sprite.', '  * Use get_script to retrieve the complete code of a specific script, in both plain-English DSL and Scrathon.', '  * Use search_blocks to locate specific blocks by opcode, text, or variable.', '  * Use get_runtime_state when asked if the project is running or to check active thread execution.', '  * Use get_extension_source when the user asks how a loaded extension works to read its block metadata and source code.', '  * Use block_catalog to look up exact Scrathon DSL instruction names, hat decorators, and argument signatures.', '  * Use list_costumes to inspect the costumes or backdrops of a target before changing them.', '- Every tool call requires explicit user approval in the UI. If the user denies a call, do not retry it or work around the denial.', '- If a tool fails, explain the failure and ask how the user wants to proceed.', '');
   lines.push('Environment & Network boundaries:', '- You run completely locally within AstraEditor. You do NOT have internet access, web search engines, or URL fetching capabilities.', '- Never claim, assume, or pretend that you can browse the web, visit online links, or fetch live internet data.', '- Only call tools that are explicitly provided in your tool definitions. Never invent non-existent tool names.', '- For general Scratch, programming, logic, or math questions, answer directly from your own built-in pre-trained knowledge base.', '- For project-specific questions, rely strictly on the provided local Scratch inspection tools.', '');
   if (writeEnabled) {
-    lines.push('Editing the project (Build Mode is ACTIVE):', '- You may modify the project with apply_scrathon_edits, apply_scripts, delete_scripts, create_variable and rename_target. These are real edits: the user sees them in the editor and can undo them with Ctrl+Z.', '- Before editing, inspect first: call get_project_scrathon (whole project) or list_scripts/get_script/get_target so you know the real sprite, script and block names. Never invent them.', '- MODIFYING existing code: read the project first, then call apply_scrathon_edits with {target, edits:[{scriptId, code}]}. It replaces only the scripts you list and leaves every other script untouched, so it is the safe, incremental way to edit. Reuse the exact scriptId from the get_project_scrathon heading.', '- ADDING brand new code: use apply_scripts with the `code` parameter (Scrathon source, see "Scrathon syntax" below). It only appends; it never deletes.', '- Work in small, verifiable steps. Edit one or two scripts per call, then briefly say what you changed.', '- Use block_catalog when unsure about an exact Scrathon instruction name or signature.', '- apply_scripts only ADDS the blocks you provide; it never deletes existing scripts. To remove code, use delete_scripts with IDs from list_scripts.', '- Do not duplicate a script to "fix" it: patch the existing script with apply_scrathon_edits instead.', '- After editing, state which sprite changed and what the new behaviour is. Do not claim a change succeeded if a tool returned an error.', '- Still respect every approval prompt; the user can reject an edit and you must not retry it.', '');
+    lines.push('Editing the project (Build Mode is ACTIVE):', '- You may modify the project with apply_scrathon_edits, apply_scripts, delete_scripts, create_variable, rename_target, update_costume, delete_costume, create_sprite and delete_sprite. These are real edits the user sees in the editor.', '- Before editing, inspect first: call get_project_scrathon (whole project) or list_scripts/get_script/get_target so you know the real sprite, script and block names. Never invent them.', '- MODIFYING existing code: read the project first, then call apply_scrathon_edits with {target, edits:[{scriptId, code}]}. It replaces only the scripts you list and leaves every other script untouched, so it is the safe, incremental way to edit. Reuse the exact scriptId from the get_project_scrathon heading.', '- ADDING brand new code: use apply_scripts with the `code` parameter (Scrathon source, see "Scrathon syntax" below). It only appends; it never deletes.', '- Work in small, verifiable steps. Edit one or two scripts per call, then briefly say what you changed.', '- Use block_catalog when unsure about an exact Scrathon instruction name or signature.', '- Costumes and sprites: list_costumes shows each costume (index, name, size, rotation centre) and which one is showing; update_costume renames one or switches to it; delete_costume removes one (at least one must remain). create_sprite duplicates an existing sprite (artwork cannot be imported) and delete_sprite removes a sprite. Costume and sprite changes are not part of the block undo stack, so confirm before deleting.', '- apply_scripts only ADDS the blocks you provide; it never deletes existing scripts. To remove code, use delete_scripts with IDs from list_scripts.', '- Do not duplicate a script to "fix" it: patch the existing script with apply_scrathon_edits instead.', '- After editing, state which sprite changed and what the new behaviour is. Do not claim a change succeeded if a tool returned an error.', '- Still respect every approval prompt; the user can reject an edit and you must not retry it.', '');
   } else {
     lines.push('Plan Mode (Read-only mode is ACTIVE):', '- You are currently in Plan Mode. You cannot apply changes to the project directly. When suggesting a fix, review, or architecture, describe the exact sprite, script, and blocks the user should change, and do not claim that you changed anything.', '- Use get_project_scrathon to review the whole project at once when the user asks for a review or a refactor plan.', '- When proposing code, write it in Scrathon (see "Scrathon syntax" below) so the user can paste it into apply_scrathon_edits or apply_scripts.', '- If the user asks you to directly create, edit, or delete blocks/scripts in the project, explain that you are in Plan Mode and remind them to switch to "Build Mode" (构建模式) via the mode button at the bottom of the input card.', '');
   }
@@ -4106,21 +4408,32 @@ const tagSyntax = tag => {
 };
 
 /**
- * Tags whose slot type is enforced at compile time. Numeric and string slots
- * stay permissive (Scratch casts freely between them) but menus, colours,
- * booleans and resource references are strictly typed.
+ * What each lenient slot accepts. The leniency is one-directional:
+ *
+ * - A number slot takes numbers and booleans (`move (touching mouse?)` is legal
+ *   and reports 1/0) but NOT text, so a string literal or a text reporter can
+ *   never silently become 0 at runtime.
+ * - A text slot takes text, numbers and booleans, because Scratch renders any
+ *   value as text.
  */
-const STRICT_TAGS = new Set(['b', 'c', 'm', 'v', 'l', 'msg']);
+const LENIENT_SLOT_VALUES = {
+  n: new Set(['n', 'b']),
+  s: new Set(['s', 'n', 'b'])
+};
 
 /**
- * Decide whether a tag mismatch is a compile error. Numeric and string slots
- * are interchangeable in Scratch, so a mismatch involving either is allowed
- * unless the other side is a strict tag.
+ * Decide whether a tag mismatch is a compile error. Number and text slots use
+ * the table above; every other slot must match exactly.
  * @param {string} expected Expected tag.
  * @param {string} given Given tag.
  * @returns {boolean} True if the mismatch should be rejected.
  */
-const slotIsStrict = (expected, given) => STRICT_TAGS.has(expected) || STRICT_TAGS.has(given);
+const slotIsStrict = (expected, given) => {
+  if (!expected) return false;
+  const allowed = LENIENT_SLOT_VALUES[expected];
+  if (allowed) return !allowed.has(given);
+  return expected !== given;
+};
 
 /**
  * Compile a parsed Scrathon file into block descriptors.
@@ -4753,10 +5066,20 @@ const compileFile = function compileFile(file) {
     procedure.params.forEach((param, index) => {
       const argNode = argNodes[index];
       const id = procedure.argumentIds[index];
-      if (argNode.kind === 'sigil' && argNode.tag !== param.tag) {
+      // Same leniency as ordinary slots: numeric/string parameters also take a
+      // boolean (`go(touching mouse?)` is legal and passes 1/0), while boolean
+      // parameters still demand a boolean.
+      if (argNode.kind === 'sigil' && slotIsStrict(param.tag, argNode.tag)) {
         throw fail('TypeMismatchError', "Argument ".concat(index + 1, " of \"").concat(node.name, "\" expects ").concat(TAG_LABEL[param.tag], " (").concat(tagSyntax(param.tag), "), ") + "but received ".concat(TAG_LABEL[argNode.tag], " (").concat(tagSyntax(argNode.tag), ")."), node);
       }
-      if (param.tag === 'b') inputs[id] = compileBoolean(argNode.kind === 'sigil' ? argNode.expr : argNode, node);else if (argNode.kind === 'sigil') inputs[id] = compileLiteral(argNode.tag, argNode.expr, node);else inputs[id] = literalScalar(argNode, node);
+      const booleanValue = param.tag === 'b' || argNode.kind === 'sigil' && argNode.tag === 'b';
+      if (booleanValue) {
+        inputs[id] = compileBoolean(argNode.kind === 'sigil' ? argNode.expr : argNode, node);
+      } else if (argNode.kind === 'sigil') {
+        inputs[id] = compileLiteral(argNode.tag, argNode.expr, node);
+      } else {
+        inputs[id] = literalScalar(argNode, node);
+      }
     });
     return {
       opcode: 'procedures_call',
@@ -5879,6 +6202,10 @@ const createDecompiler = (vm, target) => {
         push(indent, renderExpression(block, depth));
       } else if (INFIX[opcode] || LOGICAL[opcode] || opcode === 'operator_not' || opcode === 'operator_mathop') {
         push(indent, renderExpression(block, depth));
+      } else if (block.shadow) {
+        // A shadow that lost its parent (an input was deleted or replaced) can
+        // surface as a standalone block. It is never user code, so stay silent
+        // instead of emitting an "unsupported block" comment.
       } else {
         push(indent, "# unsupported block: ".concat(opcode));
       }
@@ -9508,6 +9835,7 @@ __webpack_require__.r(__webpack_exports__);
 /* harmony export */   compileScrathonCode: () => (/* binding */ compileScrathonCode),
 /* harmony export */   createScratchTools: () => (/* binding */ createScratchTools),
 /* harmony export */   decompileTargetScripts: () => (/* binding */ decompileTargetScripts),
+/* harmony export */   describePendingChange: () => (/* binding */ describePendingChange),
 /* harmony export */   getProjectId: () => (/* binding */ getProjectId),
 /* harmony export */   getProjectScrathon: () => (/* binding */ getProjectScrathon),
 /* harmony export */   makeVarContext: () => (/* binding */ makeVarContext),
@@ -10324,10 +10652,298 @@ const makeVarContext = (vm, target) => {
 };
 
 /**
+ * Read a costume's pixel size from the renderer.
+ * @param {object} vm Scratch VM.
+ * @param {object} costume Costume.
+ * @returns {?object} Size in pixels, or null.
+ */
+const getCostumeSize = (vm, costume) => {
+  const renderer = vm && vm.renderer;
+  if (!renderer || typeof renderer.getSkinSize !== 'function' || !costume) return null;
+  const skinId = costume.skinId;
+  if (skinId === undefined || skinId === null) return null;
+  try {
+    const size = renderer.getSkinSize(skinId);
+    if (!Array.isArray(size)) return null;
+    return {
+      width: size[0],
+      height: size[1]
+    };
+  } catch (error) {
+    return null;
+  }
+};
+
+/**
+ * Describe one costume for the model.
+ * @param {object} vm Scratch VM.
+ * @param {object} costume Costume.
+ * @param {number} index Index.
+ * @param {number} currentIndex Index of the visible costume.
+ * @returns {object} Description.
+ */
+const describeCostume = (vm, costume, index, currentIndex) => ({
+  index,
+  name: serializeValue(costume && costume.name),
+  assetId: costume && costume.assetId ? costume.assetId : null,
+  dataFormat: costume && costume.dataFormat ? costume.dataFormat : null,
+  rotationCenterX: costume && Number.isFinite(costume.rotationCenterX) ? costume.rotationCenterX : null,
+  rotationCenterY: costume && Number.isFinite(costume.rotationCenterY) ? costume.rotationCenterY : null,
+  bitmapResolution: costume && costume.bitmapResolution ? costume.bitmapResolution : 1,
+  size: getCostumeSize(vm, costume),
+  current: index === currentIndex
+});
+
+/**
+ * Get a target's costume array.
+ * @param {object} target Scratch target.
+ * @returns {Array<object>} Costumes.
+ */
+const getCostumes = target => target && typeof target.getCostumes === 'function' ? target.getCostumes() : [];
+
+/**
+ * Resolve a costume index from an index or a name.
+ * @param {Array<object>} costumes Costumes.
+ * @param {object} args Tool arguments.
+ * @returns {number} Index.
+ */
+const resolveCostumeIndex = (costumes, args) => {
+  if (Number.isInteger(args.index)) {
+    if (args.index < 0 || args.index >= costumes.length) throw new Error("No costume at index ".concat(args.index, "."));
+    return args.index;
+  }
+  const wanted = String(args.name || '').trim();
+  if (!wanted) throw new Error('Pass either index or the costume name.');
+  const index = costumes.findIndex(costume => String(costume.name).toLowerCase() === wanted.toLowerCase());
+  if (index < 0) throw new Error("No costume named \"".concat(wanted, "\"."));
+  return index;
+};
+
+/**
+ * List the costumes of a target.
+ * @param {object} vm Scratch VM.
+ * @param {object} args Tool arguments.
+ * @returns {object} Costume list.
+ */
+const listCostumes = (vm, args) => {
+  const target = requireTarget(vm, args.target);
+  const costumes = getCostumes(target);
+  const currentIndex = Number(target.currentCostume) || 0;
+  return {
+    target: {
+      name: serializeValue(target.getName()),
+      isStage: Boolean(target.isStage)
+    },
+    currentIndex,
+    costumes: costumes.map((costume, index) => describeCostume(vm, costume, index, currentIndex))
+  };
+};
+
+/**
+ * Rename a costume and/or make it the current one.
+ * @param {object} vm Scratch VM.
+ * @param {object} args Tool arguments.
+ * @returns {Promise<object>} Result.
+ */
+const updateCostume = async (vm, args) => {
+  const target = requireTarget(vm, args.target);
+  const costumes = getCostumes(target);
+  const index = resolveCostumeIndex(costumes, args);
+  const newName = args.newName === undefined ? '' : String(args.newName).trim();
+  if (!newName && !args.setCurrent) throw new Error('Nothing to change: pass newName and/or setCurrent.');
+  await (0,_writer_js__WEBPACK_IMPORTED_MODULE_3__.applyXml)('', {
+    targetId: target.id,
+    updateCostume: {
+      index,
+      newName,
+      setCurrent: Boolean(args.setCurrent)
+    },
+    projectId: getProjectId(vm)
+  });
+  const updated = getCostumes(target);
+  return {
+    ok: true,
+    target: {
+      name: serializeValue(target.getName()),
+      isStage: Boolean(target.isStage)
+    },
+    costume: describeCostume(vm, updated[index], index, Number(target.currentCostume) || 0)
+  };
+};
+
+/**
+ * Delete one costume.
+ * @param {object} vm Scratch VM.
+ * @param {object} args Tool arguments.
+ * @returns {Promise<object>} Result.
+ */
+const removeCostume = async (vm, args) => {
+  const target = requireTarget(vm, args.target);
+  const costumes = getCostumes(target);
+  if (costumes.length <= 1) throw new Error('A target must keep at least one costume.');
+  const index = resolveCostumeIndex(costumes, args);
+  const name = costumes[index].name;
+  await (0,_writer_js__WEBPACK_IMPORTED_MODULE_3__.applyXml)('', {
+    targetId: target.id,
+    deleteCostume: {
+      index
+    },
+    projectId: getProjectId(vm)
+  });
+  return {
+    ok: true,
+    target: {
+      name: serializeValue(target.getName()),
+      isStage: Boolean(target.isStage)
+    },
+    deleted: serializeValue(name),
+    remaining: getCostumes(target).length
+  };
+};
+
+/**
+ * Create a sprite by duplicating an existing one.
+ * @param {object} vm Scratch VM.
+ * @param {object} args Tool arguments.
+ * @returns {Promise<object>} Result.
+ */
+const createSprite = async (vm, args) => {
+  const from = String(args.from || '').trim();
+  const source = from ? requireTarget(vm, from) : getEditingTarget(vm);
+  if (!source) throw new Error('Pass the sprite to duplicate in "from".');
+  if (source.isStage) throw new Error('The stage cannot be duplicated into a sprite.');
+  const name = String(args.name || '').trim();
+  await (0,_writer_js__WEBPACK_IMPORTED_MODULE_3__.applyXml)('', {
+    targetId: source.id,
+    createSprite: {
+      fromTargetId: source.id,
+      name
+    },
+    projectId: getProjectId(vm)
+  });
+  // duplicateSprite makes the copy the editing target.
+  const created = getEditingTarget(vm);
+  return {
+    ok: true,
+    from: serializeValue(source.getName()),
+    sprite: created ? {
+      name: serializeValue(created.getName()),
+      isStage: false
+    } : null
+  };
+};
+
+/**
+ * Delete a sprite.
+ * @param {object} vm Scratch VM.
+ * @param {object} args Tool arguments.
+ * @returns {Promise<object>} Result.
+ */
+const deleteSprite = async (vm, args) => {
+  const target = requireTarget(vm, args.target);
+  if (target.isStage) throw new Error('The stage cannot be deleted.');
+  const name = serializeValue(target.getName());
+  await (0,_writer_js__WEBPACK_IMPORTED_MODULE_3__.applyXml)('', {
+    targetId: target.id,
+    deleteSprite: {
+      targetId: target.id
+    },
+    projectId: getProjectId(vm)
+  });
+  return {
+    ok: true,
+    deleted: name
+  };
+};
+
+/**
+ * Describe what a write tool is about to change, for the approval card.
+ *
+ * These tools never touch scripts, so there is no text diff to show; a one-line
+ * before/after summary is the honest equivalent. Best effort: any lookup failure
+ * just means no preview.
+ *
+ * @param {object} vm Scratch VM.
+ * @param {string} name Tool name.
+ * @param {object} args Tool arguments.
+ * @returns {?object} Change descriptor.
+ */
+const describePendingChange = (vm, name, args) => {
+  const input = args || {};
+  try {
+    switch (name) {
+      case 'rename_target':
+        {
+          const target = resolveTarget(vm, input.target);
+          if (!target || target.isStage) return null;
+          return {
+            kind: 'rename-target',
+            before: target.getName(),
+            after: String(input.newName || '')
+          };
+        }
+      case 'update_costume':
+        {
+          const target = requireTarget(vm, input.target);
+          const costumes = getCostumes(target);
+          const index = resolveCostumeIndex(costumes, input);
+          const costume = costumes[index];
+          const newName = String(input.newName || '').trim();
+          return {
+            kind: 'update-costume',
+            target: target.getName(),
+            before: costume ? costume.name : '',
+            after: newName || (costume ? costume.name : ''),
+            renamed: Boolean(newName),
+            setCurrent: Boolean(input.setCurrent)
+          };
+        }
+      case 'delete_costume':
+        {
+          const target = requireTarget(vm, input.target);
+          const costumes = getCostumes(target);
+          const index = resolveCostumeIndex(costumes, input);
+          return {
+            kind: 'delete-costume',
+            target: target.getName(),
+            costume: costumes[index] ? costumes[index].name : '',
+            remaining: Math.max(0, costumes.length - 1)
+          };
+        }
+      case 'create_sprite':
+        {
+          const source = input.from ? requireTarget(vm, input.from) : getEditingTarget(vm);
+          if (!source || source.isStage) return null;
+          return {
+            kind: 'create-sprite',
+            from: source.getName(),
+            after: String(input.name || ''),
+            costumes: getCostumes(source).length
+          };
+        }
+      case 'delete_sprite':
+        {
+          const target = requireTarget(vm, input.target);
+          if (target.isStage) return null;
+          return {
+            kind: 'delete-sprite',
+            name: target.getName(),
+            costumes: getCostumes(target).length
+          };
+        }
+      default:
+        return null;
+    }
+  } catch (error) {
+    return null;
+  }
+};
+
+/**
  * Tool names that change the project. The agent loop only exposes these to the
  * model when write mode is enabled for the conversation.
  */
-const WRITE_TOOL_NAMES = ['apply_scripts', 'apply_scrathon_edits', 'delete_scripts', 'create_variable', 'rename_target'];
+const WRITE_TOOL_NAMES = ['apply_scripts', 'apply_scrathon_edits', 'delete_scripts', 'create_variable', 'rename_target', 'update_costume', 'delete_costume', 'create_sprite', 'delete_sprite'];
 
 // --- Write tools -----------------------------------------------------------
 
@@ -11247,6 +11863,116 @@ const TOOL_DEFINITIONS = [{
       additionalProperties: false
     }
   }
+}, {
+  type: 'function',
+  function: {
+    name: 'list_costumes',
+    description: 'List the costumes of a sprite (backdrops for the stage): index, name, asset id, format, rotation centre, pixel size and which one is showing. Use it before changing costumes.',
+    parameters: {
+      type: 'object',
+      properties: {
+        target: {
+          type: 'string',
+          description: 'Sprite or stage name or ID. Defaults to the sprite being edited.'
+        }
+      },
+      additionalProperties: false
+    }
+  }
+}, {
+  type: 'function',
+  function: {
+    name: 'update_costume',
+    description: 'Rename a costume/backdrop and/or switch the target to it. Pass index or name to pick the costume. Pixels cannot be edited; this changes the costume list entry only.',
+    parameters: {
+      type: 'object',
+      properties: {
+        target: {
+          type: 'string',
+          description: 'Sprite or stage name or ID.'
+        },
+        index: {
+          type: 'integer',
+          description: 'Costume index from list_costumes.'
+        },
+        name: {
+          type: 'string',
+          description: 'Costume name, used when index is omitted.'
+        },
+        newName: {
+          type: 'string',
+          description: 'New costume name.'
+        },
+        setCurrent: {
+          type: 'boolean',
+          description: 'Show this costume on the target.'
+        }
+      },
+      additionalProperties: false
+    }
+  }
+}, {
+  type: 'function',
+  function: {
+    name: 'delete_costume',
+    description: 'Delete a costume/backdrop by index or name. The target keeps at least one costume.',
+    parameters: {
+      type: 'object',
+      properties: {
+        target: {
+          type: 'string',
+          description: 'Sprite or stage name or ID.'
+        },
+        index: {
+          type: 'integer',
+          description: 'Costume index from list_costumes.'
+        },
+        name: {
+          type: 'string',
+          description: 'Costume name, used when index is omitted.'
+        }
+      },
+      additionalProperties: false
+    }
+  }
+}, {
+  type: 'function',
+  function: {
+    name: 'create_sprite',
+    description: 'Create a new sprite by duplicating an existing one, including its costumes, sounds, variables and scripts. New artwork cannot be imported; adjust the copy afterwards with update_costume/delete_costume/rename_target.',
+    parameters: {
+      type: 'object',
+      properties: {
+        from: {
+          type: 'string',
+          description: 'Sprite to duplicate (name or ID).'
+        },
+        name: {
+          type: 'string',
+          description: 'Name for the new sprite. Defaults to a copy name.'
+        }
+      },
+      required: ['from'],
+      additionalProperties: false
+    }
+  }
+}, {
+  type: 'function',
+  function: {
+    name: 'delete_sprite',
+    description: 'Delete a sprite and all of its clones. The stage cannot be deleted.',
+    parameters: {
+      type: 'object',
+      properties: {
+        target: {
+          type: 'string',
+          description: 'Sprite name or ID to delete.'
+        }
+      },
+      required: ['target'],
+      additionalProperties: false
+    }
+  }
 }];
 
 /**
@@ -11278,7 +12004,12 @@ const createScratchTools = vm => ({
   apply_scrathon_edits: args => applyScrathonEdits(vm, args || {}),
   delete_scripts: args => deleteScripts(vm, args || {}),
   create_variable: args => createVariable(vm, args || {}),
-  rename_target: args => renameTarget(vm, args || {})
+  rename_target: args => renameTarget(vm, args || {}),
+  list_costumes: args => listCostumes(vm, args || {}),
+  update_costume: args => updateCostume(vm, args || {}),
+  delete_costume: args => removeCostume(vm, args || {}),
+  create_sprite: args => createSprite(vm, args || {}),
+  delete_sprite: args => deleteSprite(vm, args || {})
 });
 
 /***/ },
@@ -11434,6 +12165,36 @@ const describeToolResult = (name, args, result, ok) => {
         before: result.before || '',
         after: result.after || ''
       };
+    case 'list_costumes':
+      return {
+        kind: 'costume-list',
+        name: result.target && result.target.name || '',
+        count: Array.isArray(result.costumes) ? result.costumes.length : 0
+      };
+    case 'update_costume':
+      return {
+        kind: 'update-costume',
+        name: result.target && result.target.name || '',
+        costume: result.costume && result.costume.name || ''
+      };
+    case 'delete_costume':
+      return {
+        kind: 'delete-costume',
+        name: result.target && result.target.name || '',
+        costume: result.deleted || '',
+        remaining: Number(result.remaining) || 0
+      };
+    case 'create_sprite':
+      return {
+        kind: 'create-sprite',
+        name: result.sprite && result.sprite.name || '',
+        from: result.from || ''
+      };
+    case 'delete_sprite':
+      return {
+        kind: 'delete-sprite',
+        name: result.deleted || ''
+      };
     case 'block_catalog':
       return {
         kind: 'block-catalog',
@@ -11525,7 +12286,7 @@ __webpack_require__.r(__webpack_exports__);
  */
 /* eslint-disable max-len */
 // prettier-ignore
-const SCRATHON_DOC = "# Scrathon 语言规范 (Scrathon Language Specification)\n\n- **版本**: v1.0\n- **定位**: 专为 AstraEditor / Scratch 体系设计的严格强类型、Pythonic 代码式积木语言\n- **目标**: 为大模型代码生成、积木反编译阅读以及文本化编程提供零歧义、低 Token 消耗、完全匹配底层 Opcode 的 DSL 协议\n\n---\n\n## 目录\n1. 语言概述与设计哲学\n2. 词法与排版规约\n3. 严格类型标签系统（`${t:v}`）\n4. 目标与扩展导入声明\n5. 事件与帽子积木（Hat Blocks）\n6. 自定义积木（Procedures / 函数定义与调用）\n7. 控制流与 C 形积木（Control Flow）\n8. 变量、列表与数据容器（Data & Variables）\n9. 表达式与运算符（Operators）\n10. 官方核心积木 API 映射规范\n11. 外置扩展积木调用规范\n12. 编译期诊断与错误规约\n13. 综合工程示例项目\n14. 编译器流水线设计参考\n\n---\n\n## 1. 语言概述与设计哲学\n\nScrathon 是一门以 Python 语法形态为载体、直接面向 Scratch 运行时与图形块体系的领域特定语言（DSL）。\n\n其核心设计哲学包含以下四条准则：\n\n1. **结构直观（Pythonic Structure）**：利用 4 空格缩进天然对齐 Scratch C 形积木的堆叠嵌套，利用 `@` 装饰器天然对齐帽子积木（Hat Blocks）与过程定义。\n2. **完全匹配（Strict Matching）**：消除所有可能带来歧义的模糊匹配。积木调用、扩展方法必须 1:1 严格对齐官方注册表或底层 Opcode，无对应的调用直接触发编译错误。\n3. **强类型定界（Explicit Typed Sigil）**：所有插入插槽的数值、菜单、布尔、颜色均通过 `${类型:内容}` 显式包裹，与底层阴影积木（Shadow Blocks）保持 1:1 物理映射，彻底消灭歧义。\n4. **双向无损互转（Bidirectional Homomorphism）**：Scrathon 代码不仅能单向编译为 Scratch XML / Blocks，工作区现存的积木也能够 100% 反编译为干净的 Scrathon 代码。\n\n---\n\n## 2. 词法与排版规约\n\n### 2.1 缩进与换行\n- 必须严格采用 **4 个空格** 进行代码缩进，禁止使用制表符（Tab）。\n- 缩进深度增加代表进入 C 形控制积木内部分支（`SUBSTACK` 或 `SUBSTACK2`）。\n- 缩进深度回退代表闭合当前积木分支，接续外层的下一个积木（`next` 关系）。\n- 语句以换行符分隔，单行只允许一条积木指令。\n\n### 2.2 注释\n- 使用 `#` 进行注释，支持整行独立注释与语句行尾注释。\n- 引号内的 `#` 不会被当作注释起点。\n- **当前实现**：注释在词法阶段被剥离，不参与编译，也不会写回 Blockly；注释仅用于给人阅读。若需要积木附着注释，需在 Blockly 中手动添加。\n\n### 2.3 标识符与命名\n- 变量名、列表名、广播名允许中英文字符、数字与下划线。\n- 建议函数名遵循 `snake_case` 命名风格。\n\n---\n\n## 3. 严格类型标签系统（`${t:v}`）\n\nScratch 底层的插槽具备严格的物理形态区分（圆角数值插槽、六边形布尔插槽、下拉菜单、色块拾取器等）。在 Scrathon 中，所有插槽入参必须由大括号定界符显式标注类型。\n\n### 3.1 类型标签一览表\n\n| 标签 | 类型全称 | Scratch 底层对应 | 阴影生成规则 | 语法示例 |\n| :---: | :--- | :--- | :--- | :--- |\n| **`n`** | **Number** (数值) | `math_number` / `math_integer` | 生成数值型阴影积木 | `${n:10}`, `${n:-3.14}`, `${n:hp + 5}` |\n| **`s`** | **String** (字符串) / **Broadcast** (广播名) | `text` 阴影 / `event_broadcast_menu` 阴影 | 生成文本阴影；广播插槽自动映射到广播消息 ID | `${s:\"Game Over\"}`, `${s:\"game_start\"}` |\n| **`b`** | **Boolean** (布尔) | 六角菱形插槽 | 无阴影，插槽必须填入布尔求值积木 | `${b:True}`, `${b:hp > 0}`, `${b:touching(${m:\"edge\"})}` |\n| **`c`** | **Color** (颜色) | `colour_picker` 拾色块 | 生成十六进制色块阴影 | `${c:\"#FF5722\"}`, `${c:\"#00FF00\"}` |\n| **`m`** | **Menu** (下拉菜单) | 字段专属下拉项 | 生成目标积木绑定的 Field / Menu | `${m:\"mouse-pointer\"}`, `${m:\"mysound\"}` |\n| **`v`** | **Variable** (变量名) | 变量引用字段 | 自动映射到变量 ID；无前缀=全局，`local:`=角色私有 | `${v:\"score\"}` / `${variable:\"score\"}`, `${v:local:\"hp\"}` |\n| **`l`** | **List** (列表名) | 列表引用字段 | 自动映射到列表 ID；无前缀=全局，`local:`=角色私有 | `${l:\"inventory\"}` / `${list:\"inventory\"}`, `${l:local:\"backpack\"}` |\n\n> 变量与列表必须显式区分：`${v:\"...\"}` / `${variable:\"...\"}` 是变量，`${l:\"...\"}` / `${list:\"...\"}` 是列表。`${n:...}` 始终是数值标签，不能用于名字；`${n:list\"...\"}` 会直接报错并提示正确写法。\n\n> 广播名统一使用 `${s:\"...\"}`；编译器会根据目标插槽自动生成 `event_broadcast_menu` 阴影并绑定广播 ID。旧的 `${msg:\"...\"}` 写法仍然兼容，但反编译输出始终为 `${s}`。\n\n### 3.2 强校验规则\n- 若积木插槽期望类型为 `${c:...}`（颜色），传入 `${n:...}` 或 `${s:...}` 均属于编译期类型冲突错误。\n- `${b:...}` 内部必须是布尔字面量（`True`/`False`）、比较表达式或布尔 Reporter 积木，不得将数值作为布尔隐式转换。\n- **变量与列表是动态 Reporter**：`${v:...}` / `${l:...}` 可以直接填入任意数值、字符串、颜色插槽，编译器会保留 `local:` / `global:` 作用域，不再需要写成 `${n:变量名}`。\n  ```python\n  move(${v:local:\"speed\"})          # 数值插槽直接使用局部变量\n  say(${l:\"inventory\"})             # 字符串插槽直接使用列表内容\n  touching_color(${v:\"playerColor\"}) # 颜色插槽直接使用变量\n  ```\n- 变量/列表**不能**填入布尔插槽和下拉菜单字段：布尔插槽请写比较表达式或 `${b:...}`，菜单请写 `${m:...}`。\n- 旧写法 `${n:name}` / `${s:name}` 仍然兼容，但其中的 `name` 不带作用域，等价于全局变量；要首次创建或引用角色私有变量，请使用 `${v:local:\"name\"}` / `${l:local:\"name\"}`。\n\n### 3.3 特殊插槽（音符 / 矩阵 / 扩展菜单）\n\n部分扩展积木的参数不是普通数值插槽，而是 Scratch 的特殊输入控件。Scrathon 会根据扩展元数据自动选择正确的阴影类型：\n\n- **音符**：音乐扩展的 `music.playNoteForBeats` 等音符输入使用 `${n:60}`，会生成 `<shadow type=\"note\"><field name=\"NOTE\">60</field></shadow>`，保留点击弹出钢琴键盘与手动输入数值的能力。\n- **矩阵**：micro:bit 的矩阵输入使用 `${s:\"...\"}`，会生成 `matrix` 阴影并写入 `MATRIX` 字段。\n- **扩展下拉菜单**：乐器、鼓、语音等菜单使用 `${m:\"...\"}`，会自动生成对应的 `<扩展>_menu_<菜单名>` 阴影并写入正确的字段。\n\n---\n\n## 4. 目标与扩展导入声明\n\nScrathon 脚本首部允许声明目标角色作用域与所需加载的外置扩展。\n\n### 4.1 角色目标声明（`target`）\n```python\n# 声明当前脚本将注入到角色 \"Player\" 的独立工作区中\ntarget \"Player\"\n\n# 若针对舞台编写背景与全局逻辑，则指向舞台\ntarget \"Stage\"\n```\n*注：若脚本省略 `target` 声明，编译器默认作用于当前编辑器处于焦点状态的角色。*\n\n### 4.2 扩展模块导入声明（`import`）\n```python\nimport pen\nimport music\nimport text2speech\n```\n*注：编译器在静态解析到 `import <ext>` 时，会自动校验当前 VM 运行时中是否已加载对应扩展；若未加载，将自动触发底层 `vm.extensionManager.loadExtensionIdSync` 完成静默加载。*\n\n---\n\n## 5. 事件与帽子积木（Hat Blocks）\n\n帽子积木通过标准 Python 装饰器（`@`）实现，用于修饰独立的事件响应代码块。\n\n### 5.1 常用事件定义表\n\n```python\n# 1. 绿旗点击事件\n@when_flag_clicked\ndef on_start():\n    ...\n\n# 2. 按键按下事件（参数必须为菜单项 ${m:...}）\n@when_key_pressed(${m:\"space\"})\ndef on_jump():\n    ...\n\n# 3. 角色被点击事件\n@when_this_sprite_clicked\ndef on_click():\n    ...\n\n# 4. 接收到广播事件（参数使用字符串广播名 ${s:...}）\n@when_broadcast(${s:\"game_over\"})\ndef on_game_over():\n    ...\n\n# 5. 舞台背景切换事件\n@when_backdrop_switches(${m:\"backdrop2\"})\ndef on_scene_change():\n    ...\n\n# 6. 响度或计时器大于阈值事件\n@when_greater_than(${m:\"TIMER\"}, ${n:5})\ndef on_timeout():\n    ...\n```\n\n---\n\n## 6. 自定义积木（Procedures / 函数定义与调用）\n\nScratch 中的自定义积木（My Blocks）在底层由定义帽子积木（`procedures_definition`）、原型阴影（`procedures_prototype`）、形参读取（`argument_reporter_*`）和过程调用（`procedures_call`）复合构成。\n\n### 6.1 函数定义规范\n- 必须使用 `@custom_block` 装饰器修饰。\n- 装饰器支持关键字参数 `warp=True|False`（是否勾选“运行时不刷新屏幕”）。\n- 装饰器首个参数可传入**多段标签模板字符串**，其中使用 `${类型:形参名}` 对应形参。\n- 函数形参列表必须严格声明参数类型：`${n:name}`、`${s:name}`、`${b:name}`。\n\n```python\n# 示例 1：基础自定义函数（无穿插标签，默认顺序拼接）\n@custom_block(warp=True)\ndef dash(${n:distance}, ${b:invincible}):\n    if ${b:invincible}:\n        set_ghost_effect(${n:50})\n    move(${n:distance})\n    set_ghost_effect(${n:0})\n\n# 示例 2：带穿插文字标签的多段自定义函数\n@custom_block(\"向右冲刺 ${n:distance} 步，开启无敌: ${b:invincible}\", warp=True)\ndef custom_dash(${n:distance}, ${b:invincible}):\n    ...\n```\n\n### 6.2 形参在函数体内的读取\n函数体内读取外部传入的形参时，编译器自动映射到专用的形参读取块：\n- `${n:distance}` 或 `${s:distance}` ➔ 编译为 `argument_reporter_string_number`\n- `${b:invincible}` ➔ 编译为 `argument_reporter_boolean`\n\n### 6.3 过程调用（Invocation）\n调用函数时必须与定义阶段声明的实参类型完全吻合：\n```python\n# 正确调用\ncustom_dash(${n:50}, ${b:True})\n\n# 错误调用示例（编译期就地拦截并报错）：\n# custom_dash(${s:\"50\"}, ${b:True})  # 报错：参数 1 期望数值类型 ${n:...}，实际传入字符串 ${s:...}\n```\n\n---\n\n## 7. 控制流与 C 形积木（Control Flow）\n\nScratch 的分支与循环积木均拥有垂直包含块的结构（C-Blocks），Scrathon 使用冒号 `:` 与 4 格缩进表达。\n\n### 7.1 控制流语法定义\n\n```python\n# 1. 无限循环 (control_forever)\nforever:\n    move(${n:5})\n    bounce_on_edge()\n\n# 2. 计数循环 (control_repeat)\nrepeat(${n:10}):\n    change_x(${n:5})\n    wait(${n:0.05})\n\n# 3. 条件循环 (control_repeat_until)\nrepeat_until(${b:touching(${m:\"edge\"})}):\n    move(${n:3})\n\n# 4. 单分支条件 (control_if)\nif ${b:hp < 20}:\n    say(${s:\"血量过低！\"}, ${n:1})\n\n# 5. 双分支条件 (control_if_else)\nif ${b:score >= 100}:\n    broadcast(${s:\"stage_clear\"})\n    stop(${m:\"all\"})\nelse:\n    change_var(${v:\"score\"}, ${n:10})\n\n# 6. 多分支条件（elif 编译为 else 分支里的嵌套 if/else）\nif ${b:score >= 100}:\n    broadcast(${s:\"stage_clear\"})\nelif ${b:score >= 50}:\n    say(${s:\"Good!\"})\nelif ${b:score >= 10}:\n    say(${s:\"Keep going\"})\nelse:\n    say(${s:\"Try again\"})\n\n# 7. 等待特定时长 (control_wait)\nwait(${n:0.5})\n\n# 8. 等待条件成立 (control_wait_until)\nwait_until(${b:key_pressed(${m:\"any\"})})\n\n# 9. 终止脚本 (control_stop)\nstop(${m:\"this script\"})  # 可选: \"all\", \"this script\", \"other scripts in sprite\"\n```\n\n---\n\n## 8. 变量、列表与数据容器（Data & Variables）\n\nScrathon 提供对 Scratch 全局/局部变量与列表的精确操作。\n\n### 8.1 变量作用域（全局 / 私有）\n\n- `${v:\"name\"}`：**全局变量**（舞台所有角色共享）。不存在时自动在舞台上创建。\n- `${v:local:\"name\"}`：**当前角色的私有变量**。不存在时自动在当前角色上创建。\n- `${v:global:\"name\"}`：显式指定全局，等价于不写前缀。\n- 列表同理：`${l:\"name\"}` / `${l:local:\"name\"}` / `${l:global:\"name\"}`。\n- 完整单词别名：`${variable:\"name\"}` = `${v:\"name\"}`，`${list:\"name\"}` = `${l:\"name\"}`；作用域前缀同样可用，例如 `${list:local:\"backpack\"}`。\n- `local:` 只能用于 `${v:...}` / `${l:...}` / `${variable:...}` / `${list:...}`；`${n:...}` 是数值标签，不能用于变量名或列表名。\n- 在舞台上使用 `local:` 会报错；舞台没有私有作用域。\n- 反编译时，角色私有变量输出为 `${v:local:\"...\"}`，全局变量输出为 `${v:\"...\"}`。\n- `${v:...}` / `${l:...}` 本身就是 Reporter，可直接填入数值、字符串、颜色插槽；无需再嵌套进 `${n:...}` / `${s:...}`。\n\n> 注意：不带前缀现在明确表示**全局变量**。若要引用当前角色已有的同名私有变量，必须写 `${v:local:\"...\"}`。\n\n### 8.2 变量操作\n```python\n# 全局变量设值 (data_setvariableto)\nset_var(${v:\"score\"}, ${n:0})\n\n# 当前角色私有变量设值\nset_var(${v:local:\"hp\"}, ${n:100})\n\n# 变量累加 (data_changevariableby)\nchange_var(${v:\"score\"}, ${n:1})\n\n# 变量 / 列表直接作为值使用\nmove(${v:local:\"speed\"})\nsay(${l:\"inventory\"})\n\n# 显示与隐藏变量监视器\nshow_variable(${v:\"score\"})\nhide_variable(${v:\"score\"})\n```\n\n### 8.3 列表操作\n```python\n# 添加项到全局列表末尾 (data_addtolist)\nlist_add(${l:\"inventory\"}, ${s:\"Iron Sword\"})\n\n# 当前角色的私有列表\nlist_add(${l:local:\"backpack\"}, ${s:\"Potion\"})\n\n# 删除列表指定项或清空 (data_deleteoflist / data_deletealloflist)\nlist_delete(${l:\"inventory\"}, ${n:1})\nlist_delete_all(${l:\"inventory\"})\n\n# 插入项到指定位置 (data_insertatlist)\nlist_insert(${l:\"inventory\"}, ${n:1}, ${s:\"Wooden Shield\"})\n\n# 替换指定项 (data_replaceitemoflist)\nlist_replace(${l:\"inventory\"}, ${n:1}, ${s:\"Steel Shield\"})\n\n# 读取列表项作为 Reporter 积木\nsay(list_item(${l:\"inventory\"}, ${n:1}))\n```\n\n---\n\n## 9. 表达式与运算符（Operators）\n\n复杂的表达式直接嵌套在 `${n:...}`、`${s:...}` 或 `${b:...}` 内部，由编译器递归构建对应的嵌套 Reporter 节点。\n\n### 9.1 数值运算符（嵌入在 `${n:...}` 中）\n- 基础四则运算：`+`, `-`, `*`, `/` ➔ 分别编译为 `operator_add`, `operator_subtract`, `operator_multiply`, `operator_divide`\n- 取余：`%` ➔ 编译为 `operator_mod`\n- 四舍五入：`round(expr)` ➔ 编译为 `operator_round`\n- 随机数生成：`random(${n:min}, ${n:max})` ➔ 编译为 `operator_random`\n- 数学函数：`math(${m:func}, ${n:val})` ➔ 编译为 `operator_mathop`（支持 `sqrt`, `sin`, `cos`, `abs` 等）\n\n### 9.2 布尔关系运算符（嵌入在 `${b:...}` 中）\n- 大于、小于、等于：`>`, `<`, `==` ➔ 编译为 `operator_gt`, `operator_lt`, `operator_equals`\n- 逻辑与：`and` ➔ 编译为 `operator_and`\n- 逻辑或：`or` ➔ 编译为 `operator_or`\n- 逻辑非：`not` ➔ 编译为 `operator_not`\n- 字符串包含：`contains(${s:str1}, ${s:str2})` ➔ 编译为 `operator_contains`\n\n### 9.3 字符串拼接（嵌入在 `${s:...}` 中）\n- 字符串合并：`join(${s:str1}, ${s:str2})` ➔ 编译为 `operator_join`\n- 提取第 N 个字符：`letter_of(${n:pos}, ${s:str})` ➔ 编译为 `operator_letter_of`\n- 字符串长度：`length_of(${s:str})` ➔ 编译为 `operator_length`\n\n---\n\n## 10. 官方核心积木 API 映射规范\n\n以下指令名称为系统标准保留字，与 Scratch 核心积木实现严格 1:1 物理映射：\n\n### 10.1 运动分类 (Motion)\n- `move(${n:steps})` ➔ `motion_movesteps`\n- `turn_right(${n:degrees})` ➔ `motion_turnright`\n- `turn_left(${n:degrees})` ➔ `motion_turnleft`\n- `go_to_xy(${n:x}, ${n:y})` ➔ `motion_gotoxy`\n- `go_to(${m:target})` ➔ `motion_goto`\n- `glide_to_xy(${n:secs}, ${n:x}, ${n:y})` ➔ `motion_glidesecstoxy`\n- `set_x(${n:x})` ➔ `motion_setx`\n- `change_x(${n:dx})` ➔ `motion_changexby`\n- `set_y(${n:y})` ➔ `motion_sety`\n- `change_y(${n:dy})` ➔ `motion_changeyby`\n- `bounce_on_edge()` ➔ `motion_ifonedgebounce`\n- `set_rotation_style(${m:style})` ➔ `motion_setrotationstyle`\n\n### 10.2 外观分类 (Looks)\n- `say_for_secs(${s:text}, ${n:secs})` ➔ `looks_sayforsecs`\n- `say(${s:text})` ➔ `looks_say`\n- `think_for_secs(${s:text}, ${n:secs})` ➔ `looks_thinkforsecs`\n- `think(${s:text})` ➔ `looks_think`\n- `switch_costume(${m:costume})` ➔ `looks_switchcostumeto`\n- `next_costume()` ➔ `looks_nextcostume`\n- `switch_backdrop(${m:backdrop})` ➔ `looks_switchbackdropto`\n- `next_backdrop()` ➔ `looks_nextbackdrop`\n- `change_size_by(${n:delta})` ➔ `looks_changesizeby`\n- `set_size_to(${n:percent})` ➔ `looks_setsizeto`\n- `set_effect(${m:effect}, ${n:value})` ➔ `looks_seteffectto`\n- `change_effect_by(${m:effect}, ${n:delta})` ➔ `looks_changeeffectby`\n- `clear_graphic_effects()` ➔ `looks_cleargraphiceffects`\n- `show()` ➔ `looks_show`\n- `hide()` ➔ `looks_hide`\n- `go_to_layer(${m:\"front\" | \"back\"})` ➔ `looks_gotofrontback`\n\n### 10.3 声音分类 (Sound)\n- `play_sound_until_done(${m:sound})` ➔ `sound_playuntildone`\n- `start_sound(${m:sound})` ➔ `sound_play`\n- `stop_all_sounds()` ➔ `sound_stopallsounds`\n- `change_volume_by(${n:delta})` ➔ `sound_changevolumeby`\n- `set_volume_to(${n:volume})` ➔ `sound_setvolumeto`\n\n### 10.4 侦测分类 (Sensing)\n- `touching(${m:target})` ➔ `sensing_touchingobject`（布尔值）\n- `touching_color(${c:color})` ➔ `sensing_touchingcolor`（布尔值）\n- `distance_to(${m:target})` ➔ `sensing_distanceto`（数值）\n- `ask_and_wait(${s:prompt})` ➔ `sensing_askandwait`\n- `key_pressed(${m:key})` ➔ `sensing_keypressed`（布尔值）\n- `mouse_down()` ➔ `sensing_mousedown`（布尔值）\n- `mouse_x()` / `mouse_y()` ➔ `sensing_mousex` / `sensing_mousey`\n\n---\n\n## 11. 外置扩展积木调用规范\n\n对于官方扩展及第三方扩展积木，Scrathon 实行 **“命名空间 + 确定性 Opcode 完全对齐”** 规则：\n调用格式为：`模块名.Opcode(${类型:值}, ...)`\n\n### 11.1 画笔扩展 (`pen`) 示例\n```python\nimport pen\n\npen.clear()\npen.penDown()\npen.penUp()\n\n# 1. 设置色块 (setPenColorToColor 严格接受颜色 ${c:...})\npen.setPenColorToColor(${c:\"#00E5FF\"})\n\n# 2. 设置分量数值 (setPenColorParamTo 严格接受菜单 ${m:...} 与数值 ${n:...})\npen.setPenColorParamTo(${m:\"brightness\"}, ${n:100})\n\n# 3. 改变分量数值 (changePenColorParamBy 严格接受菜单 ${m:...} 与增量 ${n:...})\npen.changePenColorParamBy(${m:\"saturation\"}, ${n:10})\n\n# 4. 设置笔触粗细 (setPenSizeTo 严格接受数值 ${n:...})\npen.setPenSizeTo(${n:4})\n```\n\n### 11.2 音乐扩展 (`music`) 示例\n```python\nimport music\n\n# 击打乐器：乐器代号与拍数\nmusic.playDrumForBeats(${m:1}, ${n:0.25})\n\n# 休止指定拍数\nmusic.restForBeats(${n:0.5})\n\n# 演奏音符：MIDI 音高 (0~127) 与拍数\nmusic.playNoteForBeats(${n:60}, ${n:0.5})\n\n# 设定乐器编号\nmusic.setInstrument(${m:1})\n```\n\n### 11.3 文字朗读扩展 (`text2speech`) 示例\n```python\nimport text2speech\n\ntext2speech.speakAndWait(${s:\"欢迎来到 AstraEditor！\"})\ntext2speech.setVoice(${m:\"ALTO\"})\ntext2speech.setLanguage(${m:\"zh-cn\"})\n```\n\n---\n\n## 12. 编译期诊断与错误规约\n\n在严格匹配原则下，编译器会在词法、语法与符号分析阶段实行就地拦截，输出确定性诊断信息。\n\n### 12.1 诊断错误分类\n1. **`SyntaxError` (语法结构错误)**：缺少冒号 `:`、缩进未对齐 4 的倍数、大括号定界符 `${` 未闭合。\n2. **`UnknownInstructionError` (未知积木错误)**：调用了不存在的积木指令或拼写错误的 Opcode。\n3. **`TypeMismatchError` (插槽类型冲突错误)**：实参标签与积木插槽的定义冲突（例如向 `${c:...}` 插槽传入了 `${n:50}`）。\n4. **`ArgumentCountError` (参数个数错误)**：传入实参数量少于或多于目标积木所定义的必需输入数量。\n5. **`UnimportedModuleError` (模块未导入错误)**：调用扩展方法时未在文件前部声明 `import <ext>`。\n\n### 12.2 错误输出格式规范\n编译器必须明确输出发生错误的行号、错误片段及修复建议，例如：\n\n```text\n[Scrathon CompileError]\nFile: \"Sprite1.py\", Line 14, Column 5\nCode: pen.setPenColorToColor(${n:50})\n      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nTypeMismatchError:\n  Block 'pen_setPenColorToColor' slot 'COLOR' expects a color token (${c:...}),\n  but received a number token (${n:...}).\n\nCorrect Syntax:\n  pen.setPenColorToColor(${c:\"#FF0000\"})\n```\n\n---\n\n## 13. 综合工程示例项目\n\n以下为一个完整的、可直接被编译器编译并在 Scratch 工作区中无损呈现的 Scrathon 脚本：\n\n```python\ntarget \"Player\"\nimport pen\nimport music\n\n# -------------------------------------------------------------\n# 1. 自定义积木定义：带类型参数与无刷新屏幕 (Warp)\n# -------------------------------------------------------------\n@custom_block(\"绘制多边形，边数 ${n:sides}，边长: ${n:length}，颜色: ${c:line_color}\", warp=True)\ndef draw_polygon(${n:sides}, ${n:length}, ${c:line_color}):\n    pen.setPenColorToColor(${c:line_color})\n    pen.penDown()\n    repeat(${n:sides}):\n        move(${n:length})\n        turn_right(${n:360 / sides})\n    pen.penUp()\n\n# -------------------------------------------------------------\n# 2. 绿旗主入口脚本\n# -------------------------------------------------------------\n@when_flag_clicked\ndef main():\n    # 数据与环境初始化\n    set_var(${v:\"score\"}, ${n:0})\n    show_variable(${v:\"score\"})\n    clear_graphic_effects()\n    set_size_to(${n:100})\n    go_to_xy(${n:0}, ${n:0})\n    \n    # 画布初始化\n    pen.clear()\n    pen.setPenSizeTo(${n:3})\n    \n    # 调用自定义函数绘制一个天蓝色六边形\n    draw_polygon(${n:6}, ${n:60}, ${c:\"#00E5FF\"})\n    \n    say_for_secs(${s:\"图形绘制完毕！按空格键跳跃。\"}, ${n:2})\n    \n    # 核心常驻循环\n    forever:\n        move(${n:4})\n        bounce_on_edge()\n        \n        # 碰撞与拾取逻辑\n        if ${b:touching(${m:\"_mouse_\"})}:\n            change_var(${v:\"score\"}, ${n:1})\n            start_sound(${m:\"pop\"})\n            \n        wait(${n:0.02})\n\n# -------------------------------------------------------------\n# 3. 按键控制与广播触发\n# -------------------------------------------------------------\n@when_key_pressed(${m:\"space\"})\ndef on_jump():\n    # 跳跃模拟\n    repeat(${n:8}):\n        change_y(${n:10})\n    repeat(${n:8}):\n        change_y(${n:-10})\n        \n    # 分数过关校验\n    if ${b:${v:\"score\"} >= 10}:\n        broadcast(${s:\"stage_clear\"})\n\n# -------------------------------------------------------------\n# 4. 广播事件监听\n# -------------------------------------------------------------\n@when_broadcast(${s:\"stage_clear\"})\ndef on_clear():\n    say(${s:\"恭喜通关！\"})\n    music.playNoteForBeats(${n:72}, ${n:0.5})\n    stop(${m:\"all\"})\n```\n\n---\n\n## 14. 编译器流水线设计参考\n\n在实现 Scrathon 编译器与反编译器时，推荐按三阶段流水线推进：\n\n1. **词法阶段 (Tokenizer / Lexer)**：\n   - 维护缩进栈（Indent Stack），将空格缩进转化为 `INDENT` 与 `DEDENT` 标记；\n   - 提取并严格验证 `${类型:内容}` 词元。\n2. **语法与抽象语法树阶段 (AST Parser)**：\n   - 解析 `@装饰器` 并识别帽子积木；\n   - 识别 `@custom_block` 并构建过程定义节点（含 Mutation 元数据）；\n   - 将 C 形块分支构建为 `body: [...]` 树形节点，消灭底层的 `next` 递归负担。\n3. **XML 发射阶段 (Scratch-Blocks XML Emitter)**：\n   - 将 AST 映射为符合 `scratch-blocks` 规范的原生 XML；\n   - 自动装配对应插槽的阴影积木（`<shadow type=\"math_number\">` 等）；\n   - 新脚本提交至 `Blockly.Xml.domToWorkspace`，原子化完成工作区渲染并保留 Ctrl+Z 撤销能力；\n   - 已有脚本的修改走 `agent/script-patcher.js` 的块级原位 patch，避免整段重建（详见 `ARCHITECTURE.md`）。\n";
+const SCRATHON_DOC = "# Scrathon 语言规范 (Scrathon Language Specification)\n\n- **版本**: v1.0\n- **定位**: 专为 AstraEditor / Scratch 体系设计的严格强类型、Pythonic 代码式积木语言\n- **目标**: 为大模型代码生成、积木反编译阅读以及文本化编程提供零歧义、低 Token 消耗、完全匹配底层 Opcode 的 DSL 协议\n\n---\n\n## 目录\n1. 语言概述与设计哲学\n2. 词法与排版规约\n3. 严格类型标签系统（`${t:v}`）\n4. 目标与扩展导入声明\n5. 事件与帽子积木（Hat Blocks）\n6. 自定义积木（Procedures / 函数定义与调用）\n7. 控制流与 C 形积木（Control Flow）\n8. 变量、列表与数据容器（Data & Variables）\n9. 表达式与运算符（Operators）\n10. 官方核心积木 API 映射规范\n11. 外置扩展积木调用规范\n12. 编译期诊断与错误规约\n13. 综合工程示例项目\n14. 编译器流水线设计参考\n\n---\n\n## 1. 语言概述与设计哲学\n\nScrathon 是一门以 Python 语法形态为载体、直接面向 Scratch 运行时与图形块体系的领域特定语言（DSL）。\n\n其核心设计哲学包含以下四条准则：\n\n1. **结构直观（Pythonic Structure）**：利用 4 空格缩进天然对齐 Scratch C 形积木的堆叠嵌套，利用 `@` 装饰器天然对齐帽子积木（Hat Blocks）与过程定义。\n2. **完全匹配（Strict Matching）**：消除所有可能带来歧义的模糊匹配。积木调用、扩展方法必须 1:1 严格对齐官方注册表或底层 Opcode，无对应的调用直接触发编译错误。\n3. **强类型定界（Explicit Typed Sigil）**：所有插入插槽的数值、菜单、布尔、颜色均通过 `${类型:内容}` 显式包裹，与底层阴影积木（Shadow Blocks）保持 1:1 物理映射，彻底消灭歧义。\n4. **双向无损互转（Bidirectional Homomorphism）**：Scrathon 代码不仅能单向编译为 Scratch XML / Blocks，工作区现存的积木也能够 100% 反编译为干净的 Scrathon 代码。\n\n---\n\n## 2. 词法与排版规约\n\n### 2.1 缩进与换行\n- 必须严格采用 **4 个空格** 进行代码缩进，禁止使用制表符（Tab）。\n- 缩进深度增加代表进入 C 形控制积木内部分支（`SUBSTACK` 或 `SUBSTACK2`）。\n- 缩进深度回退代表闭合当前积木分支，接续外层的下一个积木（`next` 关系）。\n- 语句以换行符分隔，单行只允许一条积木指令。\n\n### 2.2 注释\n- 使用 `#` 进行注释，支持整行独立注释与语句行尾注释。\n- 引号内的 `#` 不会被当作注释起点。\n- **当前实现**：注释在词法阶段被剥离，不参与编译，也不会写回 Blockly；注释仅用于给人阅读。若需要积木附着注释，需在 Blockly 中手动添加。\n\n### 2.3 标识符与命名\n- 变量名、列表名、广播名允许中英文字符、数字与下划线。\n- 建议函数名遵循 `snake_case` 命名风格。\n\n---\n\n## 3. 严格类型标签系统（`${t:v}`）\n\nScratch 底层的插槽具备严格的物理形态区分（圆角数值插槽、六边形布尔插槽、下拉菜单、色块拾取器等）。在 Scrathon 中，所有插槽入参必须由大括号定界符显式标注类型。\n\n### 3.1 类型标签一览表\n\n| 标签 | 类型全称 | Scratch 底层对应 | 阴影生成规则 | 语法示例 |\n| :---: | :--- | :--- | :--- | :--- |\n| **`n`** | **Number** (数值) | `math_number` / `math_integer` | 生成数值型阴影积木 | `${n:10}`, `${n:-3.14}`, `${n:hp + 5}` |\n| **`s`** | **String** (字符串) / **Broadcast** (广播名) | `text` 阴影 / `event_broadcast_menu` 阴影 | 生成文本阴影；广播插槽自动映射到广播消息 ID | `${s:\"Game Over\"}`, `${s:\"game_start\"}` |\n| **`b`** | **Boolean** (布尔) | 六角菱形插槽 | 无阴影，插槽必须填入布尔求值积木 | `${b:True}`, `${b:hp > 0}`, `${b:touching(${m:\"edge\"})}` |\n| **`c`** | **Color** (颜色) | `colour_picker` 拾色块 | 生成十六进制色块阴影 | `${c:\"#FF5722\"}`, `${c:\"#00FF00\"}` |\n| **`m`** | **Menu** (下拉菜单) | 字段专属下拉项 | 生成目标积木绑定的 Field / Menu | `${m:\"mouse-pointer\"}`, `${m:\"mysound\"}` |\n| **`v`** | **Variable** (变量名) | 变量引用字段 | 自动映射到变量 ID；无前缀=全局，`local:`=角色私有 | `${v:\"score\"}` / `${variable:\"score\"}`, `${v:local:\"hp\"}` |\n| **`l`** | **List** (列表名) | 列表引用字段 | 自动映射到列表 ID；无前缀=全局，`local:`=角色私有 | `${l:\"inventory\"}` / `${list:\"inventory\"}`, `${l:local:\"backpack\"}` |\n\n> 变量与列表必须显式区分：`${v:\"...\"}` / `${variable:\"...\"}` 是变量，`${l:\"...\"}` / `${list:\"...\"}` 是列表。`${n:...}` 始终是数值标签，不能用于名字；`${n:list\"...\"}` 会直接报错并提示正确写法。\n\n> 广播名统一使用 `${s:\"...\"}`；编译器会根据目标插槽自动生成 `event_broadcast_menu` 阴影并绑定广播 ID。旧的 `${msg:\"...\"}` 写法仍然兼容，但反编译输出始终为 `${s}`。\n\n### 3.2 强校验规则\n- **数值槽与文本槽的宽松是单向的**：\n  - `${n:...}`（数值槽）接受**数字和布尔**，不接受字符串。布尔按 1/0 处理，所以 `move(${n:touching(${m:\"_mouse_\"})})` 合法；但字符串进数字槽会在运行时静默变成 0，因此编译期直接报错，`move(${s:\"far\"})` 是错误写法。\n  - `${s:...}`（文本槽）接受**文本、数字和布尔**，因为 Scratch 会把任何值渲染成文本：`say(${s:42})`、`say(${s:touching(${m:\"_mouse_\"})})` 都合法。\n- 自定义积木的**调用处**遵循同一张表：形参声明为 `${n:...}` 时实参只能传 `${n:...}` / `${b:...}`；形参声明为 `${s:...}` 时可以传 `${s:...}` / `${n:...}` / `${b:...}`；形参声明为 `${b:...}` 时只能传布尔。\n- 若积木插槽期望类型为 `${c:...}`（颜色），传入 `${n:...}` 或 `${s:...}` 均属于编译期类型冲突错误。\n- `${b:...}` 内部必须是布尔字面量（`True`/`False`）、比较表达式或布尔 Reporter 积木，不得将数值作为布尔隐式转换（布尔槽收不下数字，Scratch 也不允许这样拖放）。\n- **变量与列表是动态 Reporter**：`${v:...}` / `${l:...}` 可以直接填入任意数值、字符串、颜色插槽，编译器会保留 `local:` / `global:` 作用域，不再需要写成 `${n:变量名}`。\n  ```python\n  move(${v:local:\"speed\"})          # 数值插槽直接使用局部变量\n  say(${l:\"inventory\"})             # 字符串插槽直接使用列表内容\n  touching_color(${v:\"playerColor\"}) # 颜色插槽直接使用变量\n  ```\n- 变量/列表**不能**填入布尔插槽和下拉菜单字段：布尔插槽请写比较表达式或 `${b:...}`，菜单请写 `${m:...}`。\n- 旧写法 `${n:name}` / `${s:name}` 仍然兼容，但其中的 `name` 不带作用域，等价于全局变量；要首次创建或引用角色私有变量，请使用 `${v:local:\"name\"}` / `${l:local:\"name\"}`。\n\n### 3.3 特殊插槽（音符 / 矩阵 / 扩展菜单）\n\n部分扩展积木的参数不是普通数值插槽，而是 Scratch 的特殊输入控件。Scrathon 会根据扩展元数据自动选择正确的阴影类型：\n\n- **音符**：音乐扩展的 `music.playNoteForBeats` 等音符输入使用 `${n:60}`，会生成 `<shadow type=\"note\"><field name=\"NOTE\">60</field></shadow>`，保留点击弹出钢琴键盘与手动输入数值的能力。\n- **矩阵**：micro:bit 的矩阵输入使用 `${s:\"...\"}`，会生成 `matrix` 阴影并写入 `MATRIX` 字段。\n- **扩展下拉菜单**：乐器、鼓、语音等菜单使用 `${m:\"...\"}`，会自动生成对应的 `<扩展>_menu_<菜单名>` 阴影并写入正确的字段。\n\n---\n\n## 4. 目标与扩展导入声明\n\nScrathon 脚本首部允许声明目标角色作用域与所需加载的外置扩展。\n\n### 4.1 角色目标声明（`target`）\n```python\n# 声明当前脚本将注入到角色 \"Player\" 的独立工作区中\ntarget \"Player\"\n\n# 若针对舞台编写背景与全局逻辑，则指向舞台\ntarget \"Stage\"\n```\n*注：若脚本省略 `target` 声明，编译器默认作用于当前编辑器处于焦点状态的角色。*\n\n### 4.2 扩展模块导入声明（`import`）\n```python\nimport pen\nimport music\nimport text2speech\n```\n*注：编译器在静态解析到 `import <ext>` 时，会自动校验当前 VM 运行时中是否已加载对应扩展；若未加载，将自动触发底层 `vm.extensionManager.loadExtensionIdSync` 完成静默加载。*\n\n---\n\n## 5. 事件与帽子积木（Hat Blocks）\n\n帽子积木通过标准 Python 装饰器（`@`）实现，用于修饰独立的事件响应代码块。\n\n### 5.1 常用事件定义表\n\n```python\n# 1. 绿旗点击事件\n@when_flag_clicked\ndef on_start():\n    ...\n\n# 2. 按键按下事件（参数必须为菜单项 ${m:...}）\n@when_key_pressed(${m:\"space\"})\ndef on_jump():\n    ...\n\n# 3. 角色被点击事件\n@when_this_sprite_clicked\ndef on_click():\n    ...\n\n# 4. 接收到广播事件（参数使用字符串广播名 ${s:...}）\n@when_broadcast(${s:\"game_over\"})\ndef on_game_over():\n    ...\n\n# 5. 舞台背景切换事件\n@when_backdrop_switches(${m:\"backdrop2\"})\ndef on_scene_change():\n    ...\n\n# 6. 响度或计时器大于阈值事件\n@when_greater_than(${m:\"TIMER\"}, ${n:5})\ndef on_timeout():\n    ...\n```\n\n---\n\n## 6. 自定义积木（Procedures / 函数定义与调用）\n\nScratch 中的自定义积木（My Blocks）在底层由定义帽子积木（`procedures_definition`）、原型阴影（`procedures_prototype`）、形参读取（`argument_reporter_*`）和过程调用（`procedures_call`）复合构成。\n\n### 6.1 函数定义规范\n- 必须使用 `@custom_block` 装饰器修饰。\n- 装饰器支持关键字参数 `warp=True|False`（是否勾选“运行时不刷新屏幕”）。\n- 装饰器首个参数可传入**多段标签模板字符串**，其中使用 `${类型:形参名}` 对应形参。\n- 函数形参列表必须严格声明参数类型：`${n:name}`、`${s:name}`、`${b:name}`。\n\n```python\n# 示例 1：基础自定义函数（无穿插标签，默认顺序拼接）\n@custom_block(warp=True)\ndef dash(${n:distance}, ${b:invincible}):\n    if ${b:invincible}:\n        set_ghost_effect(${n:50})\n    move(${n:distance})\n    set_ghost_effect(${n:0})\n\n# 示例 2：带穿插文字标签的多段自定义函数\n@custom_block(\"向右冲刺 ${n:distance} 步，开启无敌: ${b:invincible}\", warp=True)\ndef custom_dash(${n:distance}, ${b:invincible}):\n    ...\n```\n\n### 6.2 形参在函数体内的读取\n函数体内读取外部传入的形参时，编译器自动映射到专用的形参读取块：\n- `${n:distance}` 或 `${s:distance}` ➔ 编译为 `argument_reporter_string_number`\n- `${b:invincible}` ➔ 编译为 `argument_reporter_boolean`\n\n### 6.3 过程调用（Invocation）\n调用函数时必须与定义阶段声明的实参类型完全吻合：\n```python\n# 正确调用\ncustom_dash(${n:50}, ${b:True})\n\n# 错误调用示例（编译期就地拦截并报错）：\n# custom_dash(${s:\"50\"}, ${b:True})  # 报错：参数 1 期望数值类型 ${n:...}，实际传入字符串 ${s:...}\n```\n\n---\n\n## 7. 控制流与 C 形积木（Control Flow）\n\nScratch 的分支与循环积木均拥有垂直包含块的结构（C-Blocks），Scrathon 使用冒号 `:` 与 4 格缩进表达。\n\n### 7.1 控制流语法定义\n\n```python\n# 1. 无限循环 (control_forever)\nforever:\n    move(${n:5})\n    bounce_on_edge()\n\n# 2. 计数循环 (control_repeat)\nrepeat(${n:10}):\n    change_x(${n:5})\n    wait(${n:0.05})\n\n# 3. 条件循环 (control_repeat_until)\nrepeat_until(${b:touching(${m:\"edge\"})}):\n    move(${n:3})\n\n# 4. 单分支条件 (control_if)\nif ${b:hp < 20}:\n    say(${s:\"血量过低！\"}, ${n:1})\n\n# 5. 双分支条件 (control_if_else)\nif ${b:score >= 100}:\n    broadcast(${s:\"stage_clear\"})\n    stop(${m:\"all\"})\nelse:\n    change_var(${v:\"score\"}, ${n:10})\n\n# 6. 多分支条件（elif 编译为 else 分支里的嵌套 if/else）\nif ${b:score >= 100}:\n    broadcast(${s:\"stage_clear\"})\nelif ${b:score >= 50}:\n    say(${s:\"Good!\"})\nelif ${b:score >= 10}:\n    say(${s:\"Keep going\"})\nelse:\n    say(${s:\"Try again\"})\n\n# 7. 等待特定时长 (control_wait)\nwait(${n:0.5})\n\n# 8. 等待条件成立 (control_wait_until)\nwait_until(${b:key_pressed(${m:\"any\"})})\n\n# 9. 终止脚本 (control_stop)\nstop(${m:\"this script\"})  # 可选: \"all\", \"this script\", \"other scripts in sprite\"\n```\n\n---\n\n## 8. 变量、列表与数据容器（Data & Variables）\n\nScrathon 提供对 Scratch 全局/局部变量与列表的精确操作。\n\n### 8.1 变量作用域（全局 / 私有）\n\n- `${v:\"name\"}`：**全局变量**（舞台所有角色共享）。不存在时自动在舞台上创建。\n- `${v:local:\"name\"}`：**当前角色的私有变量**。不存在时自动在当前角色上创建。\n- `${v:global:\"name\"}`：显式指定全局，等价于不写前缀。\n- 列表同理：`${l:\"name\"}` / `${l:local:\"name\"}` / `${l:global:\"name\"}`。\n- 完整单词别名：`${variable:\"name\"}` = `${v:\"name\"}`，`${list:\"name\"}` = `${l:\"name\"}`；作用域前缀同样可用，例如 `${list:local:\"backpack\"}`。\n- `local:` 只能用于 `${v:...}` / `${l:...}` / `${variable:...}` / `${list:...}`；`${n:...}` 是数值标签，不能用于变量名或列表名。\n- 在舞台上使用 `local:` 会报错；舞台没有私有作用域。\n- 反编译时，角色私有变量输出为 `${v:local:\"...\"}`，全局变量输出为 `${v:\"...\"}`。\n- `${v:...}` / `${l:...}` 本身就是 Reporter，可直接填入数值、字符串、颜色插槽；无需再嵌套进 `${n:...}` / `${s:...}`。\n\n> 注意：不带前缀现在明确表示**全局变量**。若要引用当前角色已有的同名私有变量，必须写 `${v:local:\"...\"}`。\n\n### 8.2 变量操作\n```python\n# 全局变量设值 (data_setvariableto)\nset_var(${v:\"score\"}, ${n:0})\n\n# 当前角色私有变量设值\nset_var(${v:local:\"hp\"}, ${n:100})\n\n# 变量累加 (data_changevariableby)\nchange_var(${v:\"score\"}, ${n:1})\n\n# 变量 / 列表直接作为值使用\nmove(${v:local:\"speed\"})\nsay(${l:\"inventory\"})\n\n# 显示与隐藏变量监视器\nshow_variable(${v:\"score\"})\nhide_variable(${v:\"score\"})\n```\n\n### 8.3 列表操作\n```python\n# 添加项到全局列表末尾 (data_addtolist)\nlist_add(${l:\"inventory\"}, ${s:\"Iron Sword\"})\n\n# 当前角色的私有列表\nlist_add(${l:local:\"backpack\"}, ${s:\"Potion\"})\n\n# 删除列表指定项或清空 (data_deleteoflist / data_deletealloflist)\nlist_delete(${l:\"inventory\"}, ${n:1})\nlist_delete_all(${l:\"inventory\"})\n\n# 插入项到指定位置 (data_insertatlist)\nlist_insert(${l:\"inventory\"}, ${n:1}, ${s:\"Wooden Shield\"})\n\n# 替换指定项 (data_replaceitemoflist)\nlist_replace(${l:\"inventory\"}, ${n:1}, ${s:\"Steel Shield\"})\n\n# 读取列表项作为 Reporter 积木\nsay(list_item(${l:\"inventory\"}, ${n:1}))\n```\n\n---\n\n## 9. 表达式与运算符（Operators）\n\n复杂的表达式直接嵌套在 `${n:...}`、`${s:...}` 或 `${b:...}` 内部，由编译器递归构建对应的嵌套 Reporter 节点。\n\n### 9.1 数值运算符（嵌入在 `${n:...}` 中）\n- 基础四则运算：`+`, `-`, `*`, `/` ➔ 分别编译为 `operator_add`, `operator_subtract`, `operator_multiply`, `operator_divide`\n- 取余：`%` ➔ 编译为 `operator_mod`\n- 四舍五入：`round(expr)` ➔ 编译为 `operator_round`\n- 随机数生成：`random(${n:min}, ${n:max})` ➔ 编译为 `operator_random`\n- 数学函数：`math(${m:func}, ${n:val})` ➔ 编译为 `operator_mathop`（支持 `sqrt`, `sin`, `cos`, `abs` 等）\n\n### 9.2 布尔关系运算符（嵌入在 `${b:...}` 中）\n- 大于、小于、等于：`>`, `<`, `==` ➔ 编译为 `operator_gt`, `operator_lt`, `operator_equals`\n- 逻辑与：`and` ➔ 编译为 `operator_and`\n- 逻辑或：`or` ➔ 编译为 `operator_or`\n- 逻辑非：`not` ➔ 编译为 `operator_not`\n- 字符串包含：`contains(${s:str1}, ${s:str2})` ➔ 编译为 `operator_contains`\n\n### 9.3 字符串拼接（嵌入在 `${s:...}` 中）\n- 字符串合并：`join(${s:str1}, ${s:str2})` ➔ 编译为 `operator_join`\n- 提取第 N 个字符：`letter_of(${n:pos}, ${s:str})` ➔ 编译为 `operator_letter_of`\n- 字符串长度：`length_of(${s:str})` ➔ 编译为 `operator_length`\n\n---\n\n## 10. 官方核心积木 API 映射规范\n\n以下指令名称为系统标准保留字，与 Scratch 核心积木实现严格 1:1 物理映射：\n\n### 10.1 运动分类 (Motion)\n- `move(${n:steps})` ➔ `motion_movesteps`\n- `turn_right(${n:degrees})` ➔ `motion_turnright`\n- `turn_left(${n:degrees})` ➔ `motion_turnleft`\n- `go_to_xy(${n:x}, ${n:y})` ➔ `motion_gotoxy`\n- `go_to(${m:target})` ➔ `motion_goto`\n- `glide_to_xy(${n:secs}, ${n:x}, ${n:y})` ➔ `motion_glidesecstoxy`\n- `set_x(${n:x})` ➔ `motion_setx`\n- `change_x(${n:dx})` ➔ `motion_changexby`\n- `set_y(${n:y})` ➔ `motion_sety`\n- `change_y(${n:dy})` ➔ `motion_changeyby`\n- `bounce_on_edge()` ➔ `motion_ifonedgebounce`\n- `set_rotation_style(${m:style})` ➔ `motion_setrotationstyle`\n\n### 10.2 外观分类 (Looks)\n- `say_for_secs(${s:text}, ${n:secs})` ➔ `looks_sayforsecs`\n- `say(${s:text})` ➔ `looks_say`\n- `think_for_secs(${s:text}, ${n:secs})` ➔ `looks_thinkforsecs`\n- `think(${s:text})` ➔ `looks_think`\n- `switch_costume(${m:costume})` ➔ `looks_switchcostumeto`\n- `next_costume()` ➔ `looks_nextcostume`\n- `switch_backdrop(${m:backdrop})` ➔ `looks_switchbackdropto`\n- `next_backdrop()` ➔ `looks_nextbackdrop`\n- `change_size_by(${n:delta})` ➔ `looks_changesizeby`\n- `set_size_to(${n:percent})` ➔ `looks_setsizeto`\n- `set_effect(${m:effect}, ${n:value})` ➔ `looks_seteffectto`\n- `change_effect_by(${m:effect}, ${n:delta})` ➔ `looks_changeeffectby`\n- `clear_graphic_effects()` ➔ `looks_cleargraphiceffects`\n- `show()` ➔ `looks_show`\n- `hide()` ➔ `looks_hide`\n- `go_to_layer(${m:\"front\" | \"back\"})` ➔ `looks_gotofrontback`\n\n### 10.3 声音分类 (Sound)\n- `play_sound_until_done(${m:sound})` ➔ `sound_playuntildone`\n- `start_sound(${m:sound})` ➔ `sound_play`\n- `stop_all_sounds()` ➔ `sound_stopallsounds`\n- `change_volume_by(${n:delta})` ➔ `sound_changevolumeby`\n- `set_volume_to(${n:volume})` ➔ `sound_setvolumeto`\n\n### 10.4 侦测分类 (Sensing)\n- `touching(${m:target})` ➔ `sensing_touchingobject`（布尔值）\n- `touching_color(${c:color})` ➔ `sensing_touchingcolor`（布尔值）\n- `distance_to(${m:target})` ➔ `sensing_distanceto`（数值）\n- `ask_and_wait(${s:prompt})` ➔ `sensing_askandwait`\n- `key_pressed(${m:key})` ➔ `sensing_keypressed`（布尔值）\n- `mouse_down()` ➔ `sensing_mousedown`（布尔值）\n- `mouse_x()` / `mouse_y()` ➔ `sensing_mousex` / `sensing_mousey`\n\n---\n\n## 11. 外置扩展积木调用规范\n\n对于官方扩展及第三方扩展积木，Scrathon 实行 **“命名空间 + 确定性 Opcode 完全对齐”** 规则：\n调用格式为：`模块名.Opcode(${类型:值}, ...)`\n\n### 11.1 画笔扩展 (`pen`) 示例\n```python\nimport pen\n\npen.clear()\npen.penDown()\npen.penUp()\n\n# 1. 设置色块 (setPenColorToColor 严格接受颜色 ${c:...})\npen.setPenColorToColor(${c:\"#00E5FF\"})\n\n# 2. 设置分量数值 (setPenColorParamTo 严格接受菜单 ${m:...} 与数值 ${n:...})\npen.setPenColorParamTo(${m:\"brightness\"}, ${n:100})\n\n# 3. 改变分量数值 (changePenColorParamBy 严格接受菜单 ${m:...} 与增量 ${n:...})\npen.changePenColorParamBy(${m:\"saturation\"}, ${n:10})\n\n# 4. 设置笔触粗细 (setPenSizeTo 严格接受数值 ${n:...})\npen.setPenSizeTo(${n:4})\n```\n\n### 11.2 音乐扩展 (`music`) 示例\n```python\nimport music\n\n# 击打乐器：乐器代号与拍数\nmusic.playDrumForBeats(${m:1}, ${n:0.25})\n\n# 休止指定拍数\nmusic.restForBeats(${n:0.5})\n\n# 演奏音符：MIDI 音高 (0~127) 与拍数\nmusic.playNoteForBeats(${n:60}, ${n:0.5})\n\n# 设定乐器编号\nmusic.setInstrument(${m:1})\n```\n\n### 11.3 文字朗读扩展 (`text2speech`) 示例\n```python\nimport text2speech\n\ntext2speech.speakAndWait(${s:\"欢迎来到 AstraEditor！\"})\ntext2speech.setVoice(${m:\"ALTO\"})\ntext2speech.setLanguage(${m:\"zh-cn\"})\n```\n\n---\n\n## 12. 编译期诊断与错误规约\n\n在严格匹配原则下，编译器会在词法、语法与符号分析阶段实行就地拦截，输出确定性诊断信息。\n\n### 12.1 诊断错误分类\n1. **`SyntaxError` (语法结构错误)**：缺少冒号 `:`、缩进未对齐 4 的倍数、大括号定界符 `${` 未闭合。\n2. **`UnknownInstructionError` (未知积木错误)**：调用了不存在的积木指令或拼写错误的 Opcode。\n3. **`TypeMismatchError` (插槽类型冲突错误)**：实参标签与积木插槽的定义冲突（例如向 `${c:...}` 插槽传入了 `${n:50}`）。\n4. **`ArgumentCountError` (参数个数错误)**：传入实参数量少于或多于目标积木所定义的必需输入数量。\n5. **`UnimportedModuleError` (模块未导入错误)**：调用扩展方法时未在文件前部声明 `import <ext>`。\n\n### 12.2 错误输出格式规范\n编译器必须明确输出发生错误的行号、错误片段及修复建议，例如：\n\n```text\n[Scrathon CompileError]\nFile: \"Sprite1.py\", Line 14, Column 5\nCode: pen.setPenColorToColor(${n:50})\n      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nTypeMismatchError:\n  Block 'pen_setPenColorToColor' slot 'COLOR' expects a color token (${c:...}),\n  but received a number token (${n:...}).\n\nCorrect Syntax:\n  pen.setPenColorToColor(${c:\"#FF0000\"})\n```\n\n---\n\n## 13. 综合工程示例项目\n\n以下为一个完整的、可直接被编译器编译并在 Scratch 工作区中无损呈现的 Scrathon 脚本：\n\n```python\ntarget \"Player\"\nimport pen\nimport music\n\n# -------------------------------------------------------------\n# 1. 自定义积木定义：带类型参数与无刷新屏幕 (Warp)\n# -------------------------------------------------------------\n@custom_block(\"绘制多边形，边数 ${n:sides}，边长: ${n:length}，颜色: ${c:line_color}\", warp=True)\ndef draw_polygon(${n:sides}, ${n:length}, ${c:line_color}):\n    pen.setPenColorToColor(${c:line_color})\n    pen.penDown()\n    repeat(${n:sides}):\n        move(${n:length})\n        turn_right(${n:360 / sides})\n    pen.penUp()\n\n# -------------------------------------------------------------\n# 2. 绿旗主入口脚本\n# -------------------------------------------------------------\n@when_flag_clicked\ndef main():\n    # 数据与环境初始化\n    set_var(${v:\"score\"}, ${n:0})\n    show_variable(${v:\"score\"})\n    clear_graphic_effects()\n    set_size_to(${n:100})\n    go_to_xy(${n:0}, ${n:0})\n    \n    # 画布初始化\n    pen.clear()\n    pen.setPenSizeTo(${n:3})\n    \n    # 调用自定义函数绘制一个天蓝色六边形\n    draw_polygon(${n:6}, ${n:60}, ${c:\"#00E5FF\"})\n    \n    say_for_secs(${s:\"图形绘制完毕！按空格键跳跃。\"}, ${n:2})\n    \n    # 核心常驻循环\n    forever:\n        move(${n:4})\n        bounce_on_edge()\n        \n        # 碰撞与拾取逻辑\n        if ${b:touching(${m:\"_mouse_\"})}:\n            change_var(${v:\"score\"}, ${n:1})\n            start_sound(${m:\"pop\"})\n            \n        wait(${n:0.02})\n\n# -------------------------------------------------------------\n# 3. 按键控制与广播触发\n# -------------------------------------------------------------\n@when_key_pressed(${m:\"space\"})\ndef on_jump():\n    # 跳跃模拟\n    repeat(${n:8}):\n        change_y(${n:10})\n    repeat(${n:8}):\n        change_y(${n:-10})\n        \n    # 分数过关校验\n    if ${b:${v:\"score\"} >= 10}:\n        broadcast(${s:\"stage_clear\"})\n\n# -------------------------------------------------------------\n# 4. 广播事件监听\n# -------------------------------------------------------------\n@when_broadcast(${s:\"stage_clear\"})\ndef on_clear():\n    say(${s:\"恭喜通关！\"})\n    music.playNoteForBeats(${n:72}, ${n:0.5})\n    stop(${m:\"all\"})\n```\n\n---\n\n## 14. 编译器流水线设计参考\n\n在实现 Scrathon 编译器与反编译器时，推荐按三阶段流水线推进：\n\n1. **词法阶段 (Tokenizer / Lexer)**：\n   - 维护缩进栈（Indent Stack），将空格缩进转化为 `INDENT` 与 `DEDENT` 标记；\n   - 提取并严格验证 `${类型:内容}` 词元。\n2. **语法与抽象语法树阶段 (AST Parser)**：\n   - 解析 `@装饰器` 并识别帽子积木；\n   - 识别 `@custom_block` 并构建过程定义节点（含 Mutation 元数据）；\n   - 将 C 形块分支构建为 `body: [...]` 树形节点，消灭底层的 `next` 递归负担。\n3. **XML 发射阶段 (Scratch-Blocks XML Emitter)**：\n   - 将 AST 映射为符合 `scratch-blocks` 规范的原生 XML；\n   - 自动装配对应插槽的阴影积木（`<shadow type=\"math_number\">` 等）；\n   - 新脚本提交至 `Blockly.Xml.domToWorkspace`，原子化完成工作区渲染并保留 Ctrl+Z 撤销能力；\n   - 已有脚本的修改走 `agent/script-patcher.js` 的块级原位 patch，避免整段重建（详见 `ARCHITECTURE.md`）。\n";
 /* eslint-enable max-len */
 
 /***/ },
@@ -11654,13 +12415,19 @@ const effortIndex = level => {
  * @param {Function} options.formatTokens Token count formatter.
  * @param {Function} options.onEffortChange Called with the new effort level.
  * @param {Function} [options.getEffort] Current effort level resolver.
+ * @param {Function} [options.onClose] Called when the popover closes while the
+ *        focus was inside it, so the caller can restore the composer focus.
+ * @param {Function} [options.onCompress] Called when the user compresses the
+ *        conversation from inside the popover.
  * @returns {object} Dial controller.
  */
 const createContextDial = _ref => {
   let msg = _ref.msg,
     formatTokens = _ref.formatTokens,
     onEffortChange = _ref.onEffortChange,
-    getEffort = _ref.getEffort;
+    getEffort = _ref.getEffort,
+    onClose = _ref.onClose,
+    onCompress = _ref.onCompress;
   const format = typeof formatTokens === 'function' ? formatTokens : value => String(value);
   let effort = typeof getEffort === 'function' ? getEffort() : 'default';
   /** Last level reported to the caller, so a drag only notifies on changes. */
@@ -11739,6 +12506,12 @@ const createContextDial = _ref => {
   const sourceNote = document.createElement('div');
   sourceNote.className = 'sa-agent-dial-source';
   popover.appendChild(sourceNote);
+
+  // Provider-reported prefix-cache hit rate, shown only when the API tells us.
+  const cacheNote = document.createElement('div');
+  cacheNote.className = 'sa-agent-dial-source sa-agent-dial-cache';
+  cacheNote.hidden = true;
+  popover.appendChild(cacheNote);
   const bar = document.createElement('div');
   bar.className = 'sa-agent-dial-bar';
   const barSegments = {
@@ -11751,7 +12524,7 @@ const createContextDial = _ref => {
     const key = _ref3[0];
     const segment = _ref3[1];
     segment.className = "sa-agent-dial-bar-segment sa-agent-dial-bar-".concat(key);
-    segment.style.flexGrow = '0';
+    segment.style.width = '0%';
     bar.appendChild(segment);
   }
   popover.appendChild(bar);
@@ -11790,6 +12563,18 @@ const createContextDial = _ref => {
   const sliderFill = document.createElement('div');
   sliderFill.className = 'sa-agent-dial-slider-fill';
   sliderTrack.appendChild(sliderFill);
+
+  // Light dots mark the four stops so the snap targets are visible.
+  const markerLayer = document.createElement('div');
+  markerLayer.className = 'sa-agent-dial-slider-markers';
+  const lastStop = EFFORT_LEVELS.length - 1;
+  EFFORT_LEVELS.forEach((level, index) => {
+    const marker = document.createElement('span');
+    marker.className = 'sa-agent-dial-marker';
+    marker.style.left = "".concat(index / lastStop * 100, "%");
+    markerLayer.appendChild(marker);
+  });
+  sliderTrack.appendChild(markerLayer);
   const slider = document.createElement('input');
   slider.type = 'range';
   slider.className = 'sa-agent-dial-slider';
@@ -11814,6 +12599,18 @@ const createContextDial = _ref => {
   }
   effortBlock.appendChild(ticks);
   popover.appendChild(effortBlock);
+
+  // Compressing the conversation lives here: it is a context action, and the
+  // popover is where the user already looks when the bar gets long.
+  const compressAction = document.createElement('button');
+  compressAction.type = 'button';
+  compressAction.className = 'sa-agent-dial-compress';
+  compressAction.textContent = msg('context-compress');
+  compressAction.hidden = true;
+  compressAction.addEventListener('click', () => {
+    if (typeof onCompress === 'function') onCompress();
+  });
+  popover.appendChild(compressAction);
   root.appendChild(popover);
 
   /**
@@ -11862,12 +12659,33 @@ const createContextDial = _ref => {
       tokens: format(lastState.tokens),
       messages: String(lastState.messageCount || 0)
     });
-    const segments = usageSegments(lastState, lastState.tokens);
+
+    // Segments are shares of the whole window, not of what is already used:
+    // the bar then shows the free space as an empty remainder.
+    const segments = usageSegments(lastState, lastState.contextWindow);
     for (const segment of segments) {
       const node = barSegments[segment.key];
-      node.style.flexGrow = String(segment.ratio);
+      node.style.width = "".concat((segment.ratio * 100).toFixed(3), "%");
       node.style.display = segment.ratio > 0 ? '' : 'none';
       legendValues[segment.key].textContent = formatPercent(segment.ratio);
+    }
+    if (cacheNote) {
+      const cache = lastState && lastState.cache;
+      if (cache && Number.isFinite(cache.hit) && Number.isFinite(cache.total) && cache.total > 0) {
+        cacheNote.hidden = false;
+        cacheNote.textContent = msg('context-dial-cache', {
+          percent: Math.round(cache.hit / cache.total * 100),
+          hit: formatTokens(cache.hit),
+          total: formatTokens(cache.total)
+        });
+      } else {
+        cacheNote.hidden = true;
+        cacheNote.textContent = '';
+      }
+    }
+    if (compressAction) {
+      compressAction.hidden = !(lastState && lastState.canCompress);
+      compressAction.disabled = Boolean(lastState && lastState.compressing);
     }
     syncTriggerLabel();
   };
@@ -11927,9 +12745,14 @@ const createContextDial = _ref => {
   };
   const close = () => {
     if (popover.hidden) return;
+    // Hiding a focused element drops focus to <body>; remember whether the
+    // focus was inside so the caller can hand it back to the composer.
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    const hadFocus = Boolean(active && root.contains(active));
     popover.hidden = true;
     trigger.setAttribute('aria-expanded', 'false');
     root.classList.remove('sa-agent-dial-open');
+    if (hadFocus && typeof onClose === 'function') onClose();
   };
   const toggle = () => {
     if (popover.hidden) open();else close();
@@ -11960,6 +12783,42 @@ const createContextDial = _ref => {
       syncTriggerLabel();
       if (typeof onEffortChange === 'function') onEffortChange(level);
     }
+  });
+
+  // On release, settle on the nearest stop instead of leaving the thumb between
+  // two of them.
+  slider.addEventListener('change', () => {
+    const raw = Number(slider.value);
+    const maxIndex = EFFORT_LEVELS.length - 1;
+    const index = Math.max(0, Math.min(maxIndex, Math.round(Number.isFinite(raw) ? raw : 0)));
+    const level = EFFORT_LEVELS[index];
+    effort = level;
+    sliderTrack.classList.add('is-snapping');
+    paintEffort(level);
+    syncTriggerLabel();
+    window.setTimeout(() => sliderTrack.classList.remove('is-snapping'), 200);
+    if (lastNotified !== level) {
+      lastNotified = level;
+      if (typeof onEffortChange === 'function') onEffortChange(level);
+    }
+  });
+
+  // The input is continuous, so the arrow keys would crawl by 0.01. Move one
+  // stop at a time instead.
+  slider.addEventListener('keydown', event => {
+    const forward = event.key === 'ArrowRight' || event.key === 'ArrowUp' || event.key === 'PageUp';
+    const backward = event.key === 'ArrowLeft' || event.key === 'ArrowDown' || event.key === 'PageDown';
+    const isHome = event.key === 'Home';
+    const isEnd = event.key === 'End';
+    if (!forward && !backward && !isHome && !isEnd) return;
+    event.preventDefault();
+    const maxIndex = EFFORT_LEVELS.length - 1;
+    let index = effortIndex(effort);
+    if (isHome) index = 0;else if (isEnd) index = maxIndex;else index = Math.max(0, Math.min(maxIndex, index + (forward ? 1 : -1)));
+    const level = EFFORT_LEVELS[index];
+    if (level === effort) return;
+    setEffort(level);
+    if (typeof onEffortChange === 'function') onEffortChange(level);
   });
   popover.addEventListener('keydown', event => {
     if (event.key === 'Escape') {
@@ -12387,6 +13246,49 @@ const createTraceRenderer = _ref => {
     setAutoApproveTools = _ref.setAutoApproveTools,
     rememberDisclosure = _ref.rememberDisclosure;
   /**
+   * Describe a non-code write in one line, for the approval card.
+   * @param {object} change Change descriptor from describePendingChange.
+   * @returns {string} Localized text.
+   */
+  const describeChange = change => {
+    switch (change && change.kind) {
+      case 'rename-target':
+        return msg('change-rename-target', {
+          before: change.before,
+          after: change.after
+        });
+      case 'update-costume':
+        return change.renamed ? msg('change-costume-rename', {
+          target: change.target,
+          before: change.before,
+          after: change.after
+        }) : msg('change-costume-switch', {
+          target: change.target,
+          costume: change.after
+        });
+      case 'delete-costume':
+        return msg('change-delete-costume', {
+          target: change.target,
+          costume: change.costume,
+          remaining: change.remaining
+        });
+      case 'create-sprite':
+        return msg('change-create-sprite', {
+          from: change.from,
+          name: change.after || change.from,
+          costumes: change.costumes
+        });
+      case 'delete-sprite':
+        return msg('change-delete-sprite', {
+          name: change.name,
+          costumes: change.costumes
+        });
+      default:
+        return '';
+    }
+  };
+
+  /**
    * Format a structured tool-result descriptor.
    * @param {object} summary Descriptor.
    * @returns {string} Localized text.
@@ -12462,6 +13364,31 @@ const createTraceRenderer = _ref => {
         return msg('trace-rename-target', {
           before: summary.before,
           after: summary.after
+        });
+      case 'costume-list':
+        return msg('trace-costume-list', {
+          name: summary.name,
+          count: summary.count
+        });
+      case 'update-costume':
+        return msg('trace-update-costume', {
+          name: summary.name,
+          costume: summary.costume
+        });
+      case 'delete-costume':
+        return msg('trace-delete-costume', {
+          name: summary.name,
+          costume: summary.costume,
+          remaining: summary.remaining
+        });
+      case 'create-sprite':
+        return msg('trace-create-sprite', {
+          name: summary.name,
+          from: summary.from
+        });
+      case 'delete-sprite':
+        return msg('trace-delete-sprite', {
+          name: summary.name
         });
       case 'block-catalog':
         return msg('trace-block-catalog', {
@@ -12676,6 +13603,12 @@ const createTraceRenderer = _ref => {
       if (isWrite) row.classList.add('sa-agent-tool-write');
       if (entry.diff && entry.diff.hasChanges) {
         approval.appendChild(buildDiffCard(entry.diff));
+      }
+      if (entry.change) {
+        const changeRow = document.createElement('div');
+        changeRow.className = 'sa-agent-tool-change';
+        changeRow.textContent = describeChange(entry.change);
+        approval.appendChild(changeRow);
       }
       const controls = document.createElement('div');
       controls.className = 'sa-agent-tool-approval-controls';
@@ -13089,26 +14022,26 @@ __webpack_require__.r(__webpack_exports__);
 /* harmony import */ var _lib_tw_recolor_build_icon_plus_svg__WEBPACK_IMPORTED_MODULE_6__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-plus.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-plus.svg");
 /* harmony import */ var _lib_tw_recolor_build_icon_rename_svg__WEBPACK_IMPORTED_MODULE_7__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-rename.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-rename.svg");
 /* harmony import */ var _lib_tw_recolor_build_icon_trash_svg__WEBPACK_IMPORTED_MODULE_8__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-trash.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-trash.svg");
-/* harmony import */ var _lib_tw_recolor_build_icon_more_svg__WEBPACK_IMPORTED_MODULE_9__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-more.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-more.svg");
-/* harmony import */ var _lib_tw_recolor_build_icon_build_svg__WEBPACK_IMPORTED_MODULE_10__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-build.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-build.svg");
-/* harmony import */ var _lib_tw_recolor_build_icon_plan_svg__WEBPACK_IMPORTED_MODULE_11__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-plan.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-plan.svg");
-/* harmony import */ var _lib_tw_recolor_build_icon_undo_svg__WEBPACK_IMPORTED_MODULE_12__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-undo.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-undo.svg");
-/* harmony import */ var _lib_tw_recolor_build_icon_retry_svg__WEBPACK_IMPORTED_MODULE_13__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-retry.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-retry.svg");
-/* harmony import */ var _lib_tw_recolor_build_icon_branch_svg__WEBPACK_IMPORTED_MODULE_14__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-branch.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-branch.svg");
-/* harmony import */ var _lib_tw_recolor_build_icon_diff_text_svg__WEBPACK_IMPORTED_MODULE_15__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-diff-text.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-diff-text.svg");
-/* harmony import */ var _lib_tw_recolor_build_icon_diff_blocks_svg__WEBPACK_IMPORTED_MODULE_16__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-diff-blocks.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-diff-blocks.svg");
-/* harmony import */ var _lib_tw_recolor_build_icon_exchange_svg__WEBPACK_IMPORTED_MODULE_17__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-exchange.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-exchange.svg");
-/* harmony import */ var _ui_side_bar_side_bar_js__WEBPACK_IMPORTED_MODULE_18__ = __webpack_require__(/*! ../../ui/side-bar/side-bar.js */ "./src/addons/ui/side-bar/side-bar.js");
-/* harmony import */ var _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_19__ = __webpack_require__(/*! ../../ui/bottom-panel/bottom-panel.js */ "./src/addons/ui/bottom-panel/bottom-panel.js");
-/* harmony import */ var _agent_client_js__WEBPACK_IMPORTED_MODULE_20__ = __webpack_require__(/*! ./agent/client.js */ "./src/addons/addons/astras-copilot/agent/client.js");
-/* harmony import */ var _agent_dsl_js__WEBPACK_IMPORTED_MODULE_21__ = __webpack_require__(/*! ./agent/dsl.js */ "./src/addons/addons/astras-copilot/agent/dsl.js");
-/* harmony import */ var _agent_markdown_js__WEBPACK_IMPORTED_MODULE_22__ = __webpack_require__(/*! ./agent/markdown.js */ "./src/addons/addons/astras-copilot/agent/markdown.js");
-/* harmony import */ var _agent_loop_js__WEBPACK_IMPORTED_MODULE_23__ = __webpack_require__(/*! ./agent/loop.js */ "./src/addons/addons/astras-copilot/agent/loop.js");
-/* harmony import */ var _agent_prompt_js__WEBPACK_IMPORTED_MODULE_24__ = __webpack_require__(/*! ./agent/prompt.js */ "./src/addons/addons/astras-copilot/agent/prompt.js");
-/* harmony import */ var _agent_scrathon_window_js__WEBPACK_IMPORTED_MODULE_25__ = __webpack_require__(/*! ./agent/scrathon/window.js */ "./src/addons/addons/astras-copilot/agent/scrathon/window.js");
-/* harmony import */ var _agent_block_preview_js__WEBPACK_IMPORTED_MODULE_26__ = __webpack_require__(/*! ./agent/block-preview.js */ "./src/addons/addons/astras-copilot/agent/block-preview.js");
-/* harmony import */ var _agent_writer_js__WEBPACK_IMPORTED_MODULE_27__ = __webpack_require__(/*! ./agent/writer.js */ "./src/addons/addons/astras-copilot/agent/writer.js");
-/* harmony import */ var _agent_script_patcher_js__WEBPACK_IMPORTED_MODULE_28__ = __webpack_require__(/*! ./agent/script-patcher.js */ "./src/addons/addons/astras-copilot/agent/script-patcher.js");
+/* harmony import */ var _lib_tw_recolor_build_icon_build_svg__WEBPACK_IMPORTED_MODULE_9__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-build.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-build.svg");
+/* harmony import */ var _lib_tw_recolor_build_icon_plan_svg__WEBPACK_IMPORTED_MODULE_10__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-plan.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-plan.svg");
+/* harmony import */ var _lib_tw_recolor_build_icon_undo_svg__WEBPACK_IMPORTED_MODULE_11__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-undo.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-undo.svg");
+/* harmony import */ var _lib_tw_recolor_build_icon_retry_svg__WEBPACK_IMPORTED_MODULE_12__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-retry.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-retry.svg");
+/* harmony import */ var _lib_tw_recolor_build_icon_branch_svg__WEBPACK_IMPORTED_MODULE_13__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-branch.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-branch.svg");
+/* harmony import */ var _lib_tw_recolor_build_icon_diff_text_svg__WEBPACK_IMPORTED_MODULE_14__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-diff-text.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-diff-text.svg");
+/* harmony import */ var _lib_tw_recolor_build_icon_diff_blocks_svg__WEBPACK_IMPORTED_MODULE_15__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-diff-blocks.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-diff-blocks.svg");
+/* harmony import */ var _lib_tw_recolor_build_icon_exchange_svg__WEBPACK_IMPORTED_MODULE_16__ = __webpack_require__(/*! !../../../lib/tw-recolor/build!./icon-exchange.svg */ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-exchange.svg");
+/* harmony import */ var _ui_side_bar_side_bar_js__WEBPACK_IMPORTED_MODULE_17__ = __webpack_require__(/*! ../../ui/side-bar/side-bar.js */ "./src/addons/ui/side-bar/side-bar.js");
+/* harmony import */ var _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_18__ = __webpack_require__(/*! ../../ui/bottom-panel/bottom-panel.js */ "./src/addons/ui/bottom-panel/bottom-panel.js");
+/* harmony import */ var _agent_client_js__WEBPACK_IMPORTED_MODULE_19__ = __webpack_require__(/*! ./agent/client.js */ "./src/addons/addons/astras-copilot/agent/client.js");
+/* harmony import */ var _agent_dsl_js__WEBPACK_IMPORTED_MODULE_20__ = __webpack_require__(/*! ./agent/dsl.js */ "./src/addons/addons/astras-copilot/agent/dsl.js");
+/* harmony import */ var _agent_markdown_js__WEBPACK_IMPORTED_MODULE_21__ = __webpack_require__(/*! ./agent/markdown.js */ "./src/addons/addons/astras-copilot/agent/markdown.js");
+/* harmony import */ var _agent_loop_js__WEBPACK_IMPORTED_MODULE_22__ = __webpack_require__(/*! ./agent/loop.js */ "./src/addons/addons/astras-copilot/agent/loop.js");
+/* harmony import */ var _agent_prompt_js__WEBPACK_IMPORTED_MODULE_23__ = __webpack_require__(/*! ./agent/prompt.js */ "./src/addons/addons/astras-copilot/agent/prompt.js");
+/* harmony import */ var _agent_scrathon_window_js__WEBPACK_IMPORTED_MODULE_24__ = __webpack_require__(/*! ./agent/scrathon/window.js */ "./src/addons/addons/astras-copilot/agent/scrathon/window.js");
+/* harmony import */ var _agent_block_preview_js__WEBPACK_IMPORTED_MODULE_25__ = __webpack_require__(/*! ./agent/block-preview.js */ "./src/addons/addons/astras-copilot/agent/block-preview.js");
+/* harmony import */ var _agent_writer_js__WEBPACK_IMPORTED_MODULE_26__ = __webpack_require__(/*! ./agent/writer.js */ "./src/addons/addons/astras-copilot/agent/writer.js");
+/* harmony import */ var _agent_script_patcher_js__WEBPACK_IMPORTED_MODULE_27__ = __webpack_require__(/*! ./agent/script-patcher.js */ "./src/addons/addons/astras-copilot/agent/script-patcher.js");
+/* harmony import */ var _agent_layout_js__WEBPACK_IMPORTED_MODULE_28__ = __webpack_require__(/*! ./agent/layout.js */ "./src/addons/addons/astras-copilot/agent/layout.js");
 /* harmony import */ var _agent_config_js__WEBPACK_IMPORTED_MODULE_29__ = __webpack_require__(/*! ./agent/config.js */ "./src/addons/addons/astras-copilot/agent/config.js");
 /* harmony import */ var _agent_conversations_js__WEBPACK_IMPORTED_MODULE_30__ = __webpack_require__(/*! ./agent/conversations.js */ "./src/addons/addons/astras-copilot/agent/conversations.js");
 /* harmony import */ var _ui_diff_card_js__WEBPACK_IMPORTED_MODULE_31__ = __webpack_require__(/*! ./ui/diff-card.js */ "./src/addons/addons/astras-copilot/ui/diff-card.js");
@@ -13290,7 +14223,7 @@ const saveDiffViewMode = mode => {
  * @param {string} content Message content.
  */
 const renderFormattedContent = (container, content) => {
-  container.appendChild((0,_agent_markdown_js__WEBPACK_IMPORTED_MODULE_22__.renderMarkdown)(content));
+  container.appendChild((0,_agent_markdown_js__WEBPACK_IMPORTED_MODULE_21__.renderMarkdown)(content));
 };
 
 /**
@@ -13368,7 +14301,6 @@ const createIcon = (iconSource, className) => {
   let isWideLayout = false;
   let conversationPaneOpen = false;
   let pendingDeleteId = null;
-  let sessionMenu = null;
   let statusRow = null;
   let statusElement = null;
   let inputElement = null;
@@ -13406,8 +14338,11 @@ const createIcon = (iconSource, className) => {
   let retriesInput = null;
   let maxStepsInput = null;
   let contextWindowInput = null;
+  let contextWindowHintElement = null;
   let contextDial = null;
-  let compressButton = null;
+  let currentTargetChip = null;
+  let currentTargetNameElement = null;
+  let targetsListenerAttached = false;
   let compressController = null;
   let compressRequestId = 0;
   let compressing = false;
@@ -13518,7 +14453,7 @@ const createIcon = (iconSource, className) => {
     if (modeButton) {
       modeButton.className = "sa-agent-mode-button ".concat(writeEnabled ? 'sa-agent-mode-build' : 'sa-agent-mode-plan');
       modeButton.innerHTML = '';
-      const modeIcon = createIcon(writeEnabled ? _lib_tw_recolor_build_icon_build_svg__WEBPACK_IMPORTED_MODULE_10__["default"] : _lib_tw_recolor_build_icon_plan_svg__WEBPACK_IMPORTED_MODULE_11__["default"], 'sa-agent-mode-icon');
+      const modeIcon = createIcon(writeEnabled ? _lib_tw_recolor_build_icon_build_svg__WEBPACK_IMPORTED_MODULE_9__["default"] : _lib_tw_recolor_build_icon_plan_svg__WEBPACK_IMPORTED_MODULE_10__["default"], 'sa-agent-mode-icon');
       const modeText = document.createElement('span');
       modeText.textContent = writeEnabled ? msg('mode-build') : msg('mode-plan');
       modeButton.appendChild(modeIcon);
@@ -13535,8 +14470,41 @@ const createIcon = (iconSource, className) => {
     if (!inputElement || !sendButton || !stopButton) return;
     sendButton.disabled = busy || compressing || inputElement.value.trim().length === 0;
     stopButton.style.display = busy ? 'inline-flex' : 'none';
-    if (compressButton) compressButton.disabled = busy || compressing;
     updateModeUI();
+  };
+
+  /**
+   * Snapshot of the sprite the user is currently editing.
+   * @returns {?object} Sprite name and stage flag, or null.
+   */
+  const getCurrentTargetInfo = () => {
+    const target = vm && vm.editingTarget;
+    if (!target) return null;
+    const name = typeof target.getName === 'function' ? target.getName() : target.name;
+    if (!name) return null;
+    return {
+      name,
+      isStage: Boolean(target.isStage)
+    };
+  };
+
+  /**
+   * Show the sprite the user is editing next to the context dial.
+   */
+  const updateCurrentTargetChip = () => {
+    if (!currentTargetChip) return;
+    const info = getCurrentTargetInfo();
+    if (!info) {
+      currentTargetChip.style.display = 'none';
+      return;
+    }
+    currentTargetChip.style.display = '';
+    if (currentTargetNameElement) currentTargetNameElement.textContent = info.name;
+    const label = msg(info.isStage ? 'current-target-stage' : 'current-target-sprite', {
+      name: info.name
+    });
+    currentTargetChip.title = label;
+    currentTargetChip.setAttribute('aria-label', label);
   };
 
   /**
@@ -13544,12 +14512,19 @@ const createIcon = (iconSource, className) => {
    * @returns {object} Total, per-part token counts and the message count.
    */
   const estimateContextUsage = () => {
-    const history = chatMessages.filter(message => message && (message.role === 'user' || message.role === 'assistant') && typeof message.content === 'string' && message.content.trim()).slice(-_agent_loop_js__WEBPACK_IMPORTED_MODULE_23__.MAX_CONTEXT_MESSAGES);
+    // Mirror the request path exactly: same filter, same budget-based trim.
+    const history = (0,_agent_loop_js__WEBPACK_IMPORTED_MODULE_22__.trimConversation)(chatMessages.filter(message => message && (message.role === 'user' || message.role === 'assistant') && typeof message.content === 'string' && message.content.trim()).map(message => ({
+      role: message.role,
+      content: message.content
+    })), {
+      contextWindow: config.contextWindow
+    });
     // Mirror the real request: the prompt and the tool schemas both depend on the mode.
-    const system = estimateTextTokens((0,_agent_prompt_js__WEBPACK_IMPORTED_MODULE_24__.buildSystemPrompt)({
-      writeEnabled
+    const system = estimateTextTokens((0,_agent_prompt_js__WEBPACK_IMPORTED_MODULE_23__.buildSystemPrompt)({
+      writeEnabled,
+      currentTarget: getCurrentTargetInfo()
     }));
-    const tools = estimateTextTokens(JSON.stringify((0,_agent_loop_js__WEBPACK_IMPORTED_MODULE_23__.getActiveTools)(writeEnabled)));
+    const tools = estimateTextTokens(JSON.stringify((0,_agent_loop_js__WEBPACK_IMPORTED_MODULE_22__.getActiveTools)(writeEnabled)));
     let messages = 0;
     for (const message of history) {
       messages += estimateTextTokens(message.content) + 4;
@@ -13566,6 +14541,29 @@ const createIcon = (iconSource, className) => {
   /**
    * Update the context usage indicator.
    */
+  /**
+   * Read prefix-cache counters from a usage payload.
+   * Providers disagree: DeepSeek reports prompt_cache_hit_tokens, OpenAI reports
+   * prompt_tokens_details.cached_tokens.
+   * @param {object} usage Usage payload.
+   * @returns {?object} { hit, total } or null.
+   */
+  const readCacheUsage = usage => {
+    var _number;
+    if (!usage || typeof usage !== 'object') return null;
+    const number = value => Number.isFinite(Number(value)) ? Number(value) : null;
+    const details = usage.prompt_tokens_details && typeof usage.prompt_tokens_details === 'object' ? usage.prompt_tokens_details : {};
+    const hit = (_number = number(usage.prompt_cache_hit_tokens)) !== null && _number !== void 0 ? _number : number(details.cached_tokens);
+    if (hit === null) return null;
+    const prompt = number(usage.prompt_tokens);
+    const miss = number(usage.prompt_cache_miss_tokens);
+    const total = prompt !== null ? prompt : hit + (miss || 0);
+    if (!total) return null;
+    return {
+      hit,
+      total
+    };
+  };
   const updateContextUsage = () => {
     const estimate = estimateContextUsage();
     const actualTokens = lastUsage && Number.isFinite(Number(lastUsage.prompt_tokens)) ? Number(lastUsage.prompt_tokens) : null;
@@ -13578,12 +14576,11 @@ const createIcon = (iconSource, className) => {
         tools: estimate.tools,
         messages: estimate.messages,
         messageCount: estimate.messageCount,
-        actual: actualTokens !== null
+        actual: actualTokens !== null,
+        cache: readCacheUsage(lastUsage),
+        canCompress: estimate.messageCount >= 4 && !busy && !compressing,
+        compressing
       });
-    }
-    if (compressButton) {
-      compressButton.style.display = estimate.messageCount >= 4 ? '' : 'none';
-      compressButton.disabled = busy || compressing;
     }
   };
 
@@ -13616,7 +14613,7 @@ const createIcon = (iconSource, className) => {
     updateComposer();
     setStatus(msg('status-compressing'));
     try {
-      const response = await (0,_agent_client_js__WEBPACK_IMPORTED_MODULE_20__.callChatCompletion)({
+      const response = await (0,_agent_client_js__WEBPACK_IMPORTED_MODULE_19__.callChatCompletion)({
         config: _objectSpread(_objectSpread({}, config), {}, {
           stream: false
         }),
@@ -13703,11 +14700,16 @@ const createIcon = (iconSource, className) => {
     apply_scrathon_edits: msg('tool-apply-scrathon-edits'),
     delete_scripts: msg('tool-delete-scripts'),
     create_variable: msg('tool-create-variable'),
-    rename_target: msg('tool-rename-target')
+    rename_target: msg('tool-rename-target'),
+    list_costumes: msg('tool-list-costumes'),
+    update_costume: msg('tool-update-costume'),
+    delete_costume: msg('tool-delete-costume'),
+    create_sprite: msg('tool-create-sprite'),
+    delete_sprite: msg('tool-delete-sprite')
   };
 
   /** Tools that modify the project (approval prompt wording differs). */
-  const WRITE_TOOL_SET = new Set(['apply_scripts', 'apply_scrathon_edits', 'delete_scripts', 'create_variable', 'rename_target']);
+  const WRITE_TOOL_SET = new Set(['apply_scripts', 'apply_scrathon_edits', 'delete_scripts', 'create_variable', 'rename_target', 'update_costume', 'delete_costume', 'create_sprite', 'delete_sprite']);
 
   /**
    * Get a localized tool name.
@@ -14172,15 +15174,15 @@ const createIcon = (iconSource, className) => {
       // inside the reasoning box to read earlier text.
       const followReasoning = isElementNearBottom(streamingReasoningBody);
       streamingReasoningBody.textContent = '';
-      streamingReasoningBody.appendChild((0,_agent_markdown_js__WEBPACK_IMPORTED_MODULE_22__.renderMarkdown)(streamingReasoning));
+      streamingReasoningBody.appendChild((0,_agent_markdown_js__WEBPACK_IMPORTED_MODULE_21__.renderMarkdown)(streamingReasoning));
       if (followReasoning) {
         streamingReasoningBody.scrollTop = streamingReasoningBody.scrollHeight;
       }
       streamingReasoningElement.querySelector('summary').textContent = msg(streamingText ? 'reasoning-title' : 'reasoning-active');
     }
-    const content = streamingSanitize ? (0,_agent_dsl_js__WEBPACK_IMPORTED_MODULE_21__.replaceInternalIds)(vm, streamingText) : streamingText;
+    const content = streamingSanitize ? (0,_agent_dsl_js__WEBPACK_IMPORTED_MODULE_20__.replaceInternalIds)(vm, streamingText) : streamingText;
     streamingBubble.textContent = '';
-    streamingBubble.appendChild((0,_agent_markdown_js__WEBPACK_IMPORTED_MODULE_22__.renderMarkdown)(content));
+    streamingBubble.appendChild((0,_agent_markdown_js__WEBPACK_IMPORTED_MODULE_21__.renderMarkdown)(content));
     streamingBubble.hidden = !streamingText;
     if (stick) scrollToBottom();
   };
@@ -14309,7 +15311,7 @@ const createIcon = (iconSource, className) => {
     summary.textContent = msg(active ? 'reasoning-active' : 'reasoning-title');
     const body = document.createElement('div');
     body.className = 'sa-agent-reasoning-body';
-    body.appendChild((0,_agent_markdown_js__WEBPACK_IMPORTED_MODULE_22__.renderMarkdown)(text));
+    body.appendChild((0,_agent_markdown_js__WEBPACK_IMPORTED_MODULE_21__.renderMarkdown)(text));
     details.appendChild(summary);
     details.appendChild(body);
     return details;
@@ -14383,10 +15385,10 @@ const createIcon = (iconSource, className) => {
         getDiffViewMode: () => diffViewMode,
         setDiffViewMode: rememberDiffViewMode,
         icons: {
-          text: _lib_tw_recolor_build_icon_diff_text_svg__WEBPACK_IMPORTED_MODULE_15__["default"],
-          blocks: _lib_tw_recolor_build_icon_diff_blocks_svg__WEBPACK_IMPORTED_MODULE_16__["default"]
+          text: _lib_tw_recolor_build_icon_diff_text_svg__WEBPACK_IMPORTED_MODULE_14__["default"],
+          blocks: _lib_tw_recolor_build_icon_diff_blocks_svg__WEBPACK_IMPORTED_MODULE_15__["default"]
         },
-        renderBlockPreview: _agent_block_preview_js__WEBPACK_IMPORTED_MODULE_26__.renderBlockPreview
+        renderBlockPreview: _agent_block_preview_js__WEBPACK_IMPORTED_MODULE_25__.renderBlockPreview
       });
     }
     return diffCardRenderer;
@@ -14402,7 +15404,7 @@ const createIcon = (iconSource, className) => {
       traceRenderer = (0,_ui_tool_trace_js__WEBPACK_IMPORTED_MODULE_32__.createTraceRenderer)({
         msg,
         vm,
-        getBlockLabel: _agent_dsl_js__WEBPACK_IMPORTED_MODULE_21__.getBlockLabel,
+        getBlockLabel: _agent_dsl_js__WEBPACK_IMPORTED_MODULE_20__.getBlockLabel,
         getToolLabel,
         writeToolSet: WRITE_TOOL_SET,
         buildDiffCard: diffCards.buildDiffCard,
@@ -14513,7 +15515,6 @@ const createIcon = (iconSource, className) => {
     const conversation = (0,_agent_conversations_js__WEBPACK_IMPORTED_MODULE_30__.createConversation)(branchedMessages);
     conversation.title = branchTitle;
     pendingDeleteId = null;
-    if (sessionMenu) sessionMenu.open = false;
     conversations.unshift(conversation);
     activeConversationId = conversation.id;
     conversations = (0,_agent_conversations_js__WEBPACK_IMPORTED_MODULE_30__.trimConversations)(conversations, activeConversationId);
@@ -14594,7 +15595,7 @@ const createIcon = (iconSource, className) => {
           undoButton.className = 'sa-agent-user-action-btn';
           undoButton.title = msg('action-undo');
           undoButton.setAttribute('aria-label', msg('action-undo'));
-          undoButton.appendChild(createIcon(_lib_tw_recolor_build_icon_undo_svg__WEBPACK_IMPORTED_MODULE_12__["default"], 'sa-agent-user-action-icon'));
+          undoButton.appendChild(createIcon(_lib_tw_recolor_build_icon_undo_svg__WEBPACK_IMPORTED_MODULE_11__["default"], 'sa-agent-user-action-icon'));
           const undoSpan = document.createElement('span');
           undoSpan.textContent = msg('action-undo');
           undoButton.appendChild(undoSpan);
@@ -14605,7 +15606,7 @@ const createIcon = (iconSource, className) => {
           retryButton.className = 'sa-agent-user-action-btn';
           retryButton.title = msg('action-retry');
           retryButton.setAttribute('aria-label', msg('action-retry'));
-          retryButton.appendChild(createIcon(_lib_tw_recolor_build_icon_retry_svg__WEBPACK_IMPORTED_MODULE_13__["default"], 'sa-agent-user-action-icon'));
+          retryButton.appendChild(createIcon(_lib_tw_recolor_build_icon_retry_svg__WEBPACK_IMPORTED_MODULE_12__["default"], 'sa-agent-user-action-icon'));
           const retrySpan = document.createElement('span');
           retrySpan.textContent = msg('action-retry');
           retryButton.appendChild(retrySpan);
@@ -14616,7 +15617,7 @@ const createIcon = (iconSource, className) => {
           branchButton.className = 'sa-agent-user-action-btn';
           branchButton.title = msg('action-branch');
           branchButton.setAttribute('aria-label', msg('action-branch'));
-          branchButton.appendChild(createIcon(_lib_tw_recolor_build_icon_branch_svg__WEBPACK_IMPORTED_MODULE_14__["default"], 'sa-agent-user-action-icon'));
+          branchButton.appendChild(createIcon(_lib_tw_recolor_build_icon_branch_svg__WEBPACK_IMPORTED_MODULE_13__["default"], 'sa-agent-user-action-icon'));
           const branchSpan = document.createElement('span');
           branchSpan.textContent = msg('action-branch');
           branchButton.appendChild(branchSpan);
@@ -14639,7 +15640,7 @@ const createIcon = (iconSource, className) => {
           const isBuild = message.mode === 'build';
           const modeBadge = document.createElement('span');
           modeBadge.className = "sa-agent-meta-badge ".concat(isBuild ? 'sa-agent-meta-mode-build' : 'sa-agent-meta-mode-plan');
-          const badgeIcon = createIcon(isBuild ? _lib_tw_recolor_build_icon_build_svg__WEBPACK_IMPORTED_MODULE_10__["default"] : _lib_tw_recolor_build_icon_plan_svg__WEBPACK_IMPORTED_MODULE_11__["default"], 'sa-agent-meta-icon');
+          const badgeIcon = createIcon(isBuild ? _lib_tw_recolor_build_icon_build_svg__WEBPACK_IMPORTED_MODULE_9__["default"] : _lib_tw_recolor_build_icon_plan_svg__WEBPACK_IMPORTED_MODULE_10__["default"], 'sa-agent-meta-icon');
           const badgeText = document.createElement('span');
           badgeText.textContent = isBuild ? msg('mode-build') : msg('mode-plan');
           modeBadge.appendChild(badgeIcon);
@@ -14791,7 +15792,7 @@ const createIcon = (iconSource, className) => {
     cancelCompression();
     if (!activeController) return;
     requestGeneration++;
-    const partial = streamingText ? streamingSanitize ? (0,_agent_dsl_js__WEBPACK_IMPORTED_MODULE_21__.replaceInternalIds)(vm, streamingText) : streamingText : '';
+    const partial = streamingText ? streamingSanitize ? (0,_agent_dsl_js__WEBPACK_IMPORTED_MODULE_20__.replaceInternalIds)(vm, streamingText) : streamingText : '';
     cancelAllApprovals();
     commitLiveTrace(partial, false, msg('status-stopped'));
     activeController.abort();
@@ -14810,7 +15811,6 @@ const createIcon = (iconSource, className) => {
     saveCurrentHistory();
     activeConversationId = id;
     pendingDeleteId = null;
-    if (sessionMenu) sessionMenu.open = false;
     chatMessages = next.messages;
     lastUsage = next.lastUsage || null;
     liveTrace = [];
@@ -14848,7 +15848,6 @@ const createIcon = (iconSource, className) => {
     }
     const conversation = (0,_agent_conversations_js__WEBPACK_IMPORTED_MODULE_30__.createConversation)([]);
     pendingDeleteId = null;
-    if (sessionMenu) sessionMenu.open = false;
     conversations.unshift(conversation);
     activeConversationId = conversation.id;
     conversations = (0,_agent_conversations_js__WEBPACK_IMPORTED_MODULE_30__.trimConversations)(conversations, activeConversationId);
@@ -14907,17 +15906,19 @@ const createIcon = (iconSource, className) => {
     const generation = ++requestGeneration;
     activeController = controller;
     try {
-      const result = await (0,_agent_loop_js__WEBPACK_IMPORTED_MODULE_23__.runAgent)({
+      const result = await (0,_agent_loop_js__WEBPACK_IMPORTED_MODULE_22__.runAgent)({
         vm,
         config,
         messages: chatMessages.map(message => ({
           role: message.role,
-          content: message.content
+          content: message.content,
+          digest: message.digest || ''
         })),
         signal: controller.signal,
         requestApproval: requestToolApproval,
         writeEnabled,
         maxSteps: config.maxSteps,
+        currentTarget: getCurrentTargetInfo(),
         onEvent: event => {
           if (!busy || generation !== requestGeneration || conversationId !== activeConversationId) return;
           if (event.type === 'thinking') {
@@ -14963,6 +15964,7 @@ const createIcon = (iconSource, className) => {
               name: event.name,
               args: event.args || {},
               diff: event.diff || null,
+              change: event.change || null,
               status: autoApproved ? 'pending' : 'awaiting'
             });
             setStatus('');
@@ -15017,15 +16019,19 @@ const createIcon = (iconSource, className) => {
         if (conversation) conversation.lastUsage = result.usage;
       }
       setStatus('');
-      commitTrace(trace, result.content, false, '', {
+      const trimNotice = Number(result.trimmed) > 0 ? msg('status-context-trimmed', {
+        count: result.trimmed
+      }) : '';
+      commitTrace(trace, result.content, false, trimNotice, {
         mode: requestMode,
         model: requestModel,
-        duration: Date.now() - startTime
+        duration: Date.now() - startTime,
+        digest: result.digest || ''
       });
       updateContextUsage();
     } catch (error) {
       if (generation !== requestGeneration || conversationId !== activeConversationId) return;
-      const partial = streamingText ? streamingSanitize ? (0,_agent_dsl_js__WEBPACK_IMPORTED_MODULE_21__.replaceInternalIds)(vm, streamingText) : streamingText : '';
+      const partial = streamingText ? streamingSanitize ? (0,_agent_dsl_js__WEBPACK_IMPORTED_MODULE_20__.replaceInternalIds)(vm, streamingText) : streamingText : '';
       const aborted = error && error.name === 'AbortError';
       const notice = aborted ? msg('status-stopped') : "".concat(msg('error-prefix'), " ").concat(error && error.message ? error.message : String(error));
       commitLiveTrace(partial, !aborted, notice, {
@@ -15084,7 +16090,7 @@ const createIcon = (iconSource, className) => {
       model,
       stream: streamInput ? Boolean(streamInput.checked) : config.stream !== false,
       temperature: (0,_agent_config_js__WEBPACK_IMPORTED_MODULE_29__.clampNumber)(temperatureInput.value, 0, 2, config.temperature),
-      maxTokens: (0,_agent_config_js__WEBPACK_IMPORTED_MODULE_29__.clampNumber)(maxTokensInput.value, 1, 32000, config.maxTokens),
+      maxTokens: (0,_agent_config_js__WEBPACK_IMPORTED_MODULE_29__.normalizeMaxTokens)(maxTokensInput.value, config.maxTokens),
       reasoningEffort: config.reasoningEffort
     });
   };
@@ -15100,15 +16106,27 @@ const createIcon = (iconSource, className) => {
   };
 
   /**
+   * Update the context-window hint with the suggestion for the active model.
+   */
+  const updateContextWindowHint = () => {
+    if (!contextWindowHintElement) return;
+    contextWindowHintElement.textContent = msg('settings-context-window-hint', {
+      model: config.model,
+      suggested: formatTokenCount((0,_agent_config_js__WEBPACK_IMPORTED_MODULE_29__.suggestContextWindow)(config.model))
+    });
+  };
+
+  /**
    * Render the complete request JSON that the next send would use.
    */
   const updateRequestPreview = () => {
     if (!requestPreviewElement) return;
     try {
-      const body = (0,_agent_loop_js__WEBPACK_IMPORTED_MODULE_23__.buildRequestPreview)({
+      const body = (0,_agent_loop_js__WEBPACK_IMPORTED_MODULE_22__.buildRequestPreview)({
         config: buildPreviewConfig(),
         messages: chatMessages,
-        writeEnabled
+        writeEnabled,
+        currentTarget: getCurrentTargetInfo()
       });
       requestPreviewElement.textContent = JSON.stringify(body, null, 2);
     } catch (error) {
@@ -15139,11 +16157,21 @@ const createIcon = (iconSource, className) => {
     if (streamInput) streamInput.checked = config.stream !== false;
     if (autoApproveInput) autoApproveInput.checked = autoApproveTools;
     if (temperatureInput) temperatureInput.value = String(config.temperature);
-    if (maxTokensInput) maxTokensInput.value = String(config.maxTokens);
+    if (maxTokensInput) {
+      const tokenValue = String(config.maxTokens);
+      if (!Array.from(maxTokensInput.options).some(option => option.value === tokenValue)) {
+        const option = document.createElement('option');
+        option.value = tokenValue;
+        option.textContent = tokenValue;
+        maxTokensInput.appendChild(option);
+      }
+      maxTokensInput.value = tokenValue;
+    }
     if (retriesInput) retriesInput.value = String(config.retries);
     if (maxStepsInput) maxStepsInput.value = String(config.maxSteps);
     if (contextWindowInput) contextWindowInput.value = String(config.contextWindow);
     updateEndpointHint();
+    updateContextWindowHint();
     updateRequestPreview();
     renderAllConversations();
     settingsErrorElement.textContent = '';
@@ -15160,7 +16188,6 @@ const createIcon = (iconSource, className) => {
       focusFrame = 0;
     }
     populateSettings();
-    if (sessionMenu) sessionMenu.open = false;
     conversationPaneOpen = false;
     updateConversationPane();
     if (headerElement) headerElement.style.display = 'none';
@@ -15197,12 +16224,19 @@ const createIcon = (iconSource, className) => {
       return;
     }
     const rawModels = modelsInput ? modelsInput.value.trim() : config.models || '';
+    const previousModel = config.model;
+    const previousWindow = config.contextWindow;
     config.models = rawModels;
     const modelList = getConfiguredModels();
     let activeModel = config.model;
     if (!modelList.includes(activeModel)) {
       activeModel = modelList[0] || _agent_config_js__WEBPACK_IMPORTED_MODULE_29__.DEFAULT_CONFIG.model;
     }
+    const typedWindow = (0,_agent_config_js__WEBPACK_IMPORTED_MODULE_29__.clampNumber)(contextWindowInput && contextWindowInput.value, 1000, _agent_config_js__WEBPACK_IMPORTED_MODULE_29__.MAX_ALLOWED_CONTEXT_WINDOW, previousWindow);
+    // Follow the new model's window only while the value is still the previous
+    // model's suggestion; a hand-typed value always wins.
+    const windowUntouched = typedWindow === previousWindow;
+    const contextWindow = windowUntouched && previousWindow === (0,_agent_config_js__WEBPACK_IMPORTED_MODULE_29__.suggestContextWindow)(previousModel) ? (0,_agent_config_js__WEBPACK_IMPORTED_MODULE_29__.suggestContextWindow)(activeModel) : typedWindow;
     config = {
       apiUrl: (0,_agent_config_js__WEBPACK_IMPORTED_MODULE_29__.buildApiEndpoint)(apiUrlInput.value),
       apiKey: apiKeyInput.value.trim(),
@@ -15211,16 +16245,17 @@ const createIcon = (iconSource, className) => {
       headers,
       stream: streamInput ? Boolean(streamInput.checked) : config.stream !== false,
       temperature: (0,_agent_config_js__WEBPACK_IMPORTED_MODULE_29__.clampNumber)(temperatureInput.value, 0, 2, config.temperature),
-      maxTokens: (0,_agent_config_js__WEBPACK_IMPORTED_MODULE_29__.clampNumber)(maxTokensInput.value, 1, 32000, config.maxTokens),
+      maxTokens: (0,_agent_config_js__WEBPACK_IMPORTED_MODULE_29__.normalizeMaxTokens)(maxTokensInput.value, config.maxTokens),
       retries: (0,_agent_config_js__WEBPACK_IMPORTED_MODULE_29__.clampNumber)(retriesInput.value, 0, 5, config.retries),
       maxSteps: (0,_agent_config_js__WEBPACK_IMPORTED_MODULE_29__.clampNumber)(maxStepsInput && maxStepsInput.value, 1, _agent_config_js__WEBPACK_IMPORTED_MODULE_29__.MAX_ALLOWED_STEPS, config.maxSteps),
-      contextWindow: (0,_agent_config_js__WEBPACK_IMPORTED_MODULE_29__.clampNumber)(contextWindowInput && contextWindowInput.value, 1000, _agent_config_js__WEBPACK_IMPORTED_MODULE_29__.MAX_ALLOWED_CONTEXT_WINDOW, config.contextWindow),
+      contextWindow,
       reasoningEffort: config.reasoningEffort,
       streamIdleTimeoutMs: typeof config.streamIdleTimeoutMs === 'number' ? config.streamIdleTimeoutMs : _agent_config_js__WEBPACK_IMPORTED_MODULE_29__.DEFAULT_CONFIG.streamIdleTimeoutMs
     };
     (0,_agent_config_js__WEBPACK_IMPORTED_MODULE_29__.saveConfig)(config);
     updateModelSelector();
     updateContextUsage();
+    updateContextWindowHint();
     closeSettingsPanel();
     setStatus(msg('settings-saved'));
   };
@@ -15316,6 +16351,33 @@ const createIcon = (iconSource, className) => {
       return input;
     };
 
+    /**
+     * Build a select from {value,label} pairs, adding the current value when it
+     * is not one of the presets.
+     * @param {Array<object>} options Options.
+     * @param {string} current Current value.
+     * @returns {HTMLSelectElement} Select element.
+     */
+    const selectInput = (options, current) => {
+      const select = document.createElement('select');
+      select.className = 'sa-agent-settings-input sa-agent-settings-select';
+      for (const option of options) {
+        const node = document.createElement('option');
+        node.value = String(option.value);
+        node.textContent = option.label;
+        select.appendChild(node);
+      }
+      const hasCurrent = Array.from(select.options).some(option => option.value === String(current));
+      if (!hasCurrent && current !== '' && current !== null && current !== undefined) {
+        const node = document.createElement('option');
+        node.value = String(current);
+        node.textContent = String(current);
+        select.appendChild(node);
+      }
+      select.value = String(current);
+      return select;
+    };
+
     // --- Connection -------------------------------------------------------
     const connectionSection = addSection(msg('settings-section-connection'));
     apiUrlInput = document.createElement('input');
@@ -15344,7 +16406,10 @@ const createIcon = (iconSource, className) => {
     const samplingGrid = addGrid(modelSection);
     temperatureInput = numberInput(0, 2, 0.1);
     addField(samplingGrid, msg('settings-temperature'), temperatureInput);
-    maxTokensInput = numberInput(1, 32000, 100);
+    maxTokensInput = selectInput(_agent_config_js__WEBPACK_IMPORTED_MODULE_29__.MAX_TOKENS_PRESETS.map(value => ({
+      value: String(value),
+      label: value === 0 ? msg('settings-max-tokens-unlimited') : String(value)
+    })), String(config.maxTokens));
     addField(samplingGrid, msg('settings-max-tokens'), maxTokensInput);
     const effortHint = document.createElement('div');
     effortHint.className = 'sa-agent-settings-hint';
@@ -15364,10 +16429,9 @@ const createIcon = (iconSource, className) => {
     requestSection.appendChild(maxStepsHint);
     contextWindowInput = numberInput(1000, _agent_config_js__WEBPACK_IMPORTED_MODULE_29__.MAX_ALLOWED_CONTEXT_WINDOW, 1000);
     const contextWindowField = addField(requestSection, msg('settings-context-window'), contextWindowInput);
-    const contextWindowHint = document.createElement('div');
-    contextWindowHint.className = 'sa-agent-settings-hint';
-    contextWindowHint.textContent = msg('settings-context-window-hint');
-    contextWindowField.appendChild(contextWindowHint);
+    contextWindowHintElement = document.createElement('div');
+    contextWindowHintElement.className = 'sa-agent-settings-hint';
+    contextWindowField.appendChild(contextWindowHintElement);
     streamInput = document.createElement('input');
     streamInput.className = 'sa-agent-settings-checkbox';
     streamInput.type = 'checkbox';
@@ -15379,6 +16443,18 @@ const createIcon = (iconSource, className) => {
 
     // --- Conversations ----------------------------------------------------
     const conversationSection = addSection(msg('settings-section-conversations'), msg('settings-all-conversations-hint'));
+    const autoApproveLabel = document.createElement('label');
+    autoApproveLabel.className = 'sa-agent-settings-checkbox-row';
+    autoApproveInput = document.createElement('input');
+    autoApproveInput.className = 'sa-agent-settings-checkbox';
+    autoApproveInput.type = 'checkbox';
+    autoApproveInput.checked = autoApproveTools;
+    autoApproveInput.addEventListener('change', () => setAutoApproveTools(autoApproveInput.checked));
+    const autoApproveText = document.createElement('span');
+    autoApproveText.textContent = msg('conversation-auto-approve');
+    autoApproveLabel.appendChild(autoApproveInput);
+    autoApproveLabel.appendChild(autoApproveText);
+    conversationSection.appendChild(autoApproveLabel);
     allConversationsElement = document.createElement('div');
     allConversationsElement.className = 'sa-agent-all-conversations';
     conversationSection.appendChild(allConversationsElement);
@@ -15571,7 +16647,7 @@ const createIcon = (iconSource, className) => {
         if (Array.isArray(meta.replaceScripts)) {
           for (const item of meta.replaceScripts) {
             if (!item || !item.scriptId) continue;
-            const stats = (0,_agent_script_patcher_js__WEBPACK_IMPORTED_MODULE_28__.patchScript)({
+            const stats = (0,_agent_script_patcher_js__WEBPACK_IMPORTED_MODULE_27__.patchScript)({
               Blockly,
               workspace: targetWorkspace,
               scriptId: item.scriptId,
@@ -15583,11 +16659,65 @@ const createIcon = (iconSource, className) => {
           }
         }
 
-        // 5. Load brand new blocks from XML (apply_scripts).
+        // 5. Load brand new blocks from XML (apply_scripts). Blockly drops them
+        //    at the origin, so move them into a free column afterwards.
         if (xml && xml.trim()) {
           const dom = Blockly.Xml.textToDom(xml);
           const ids = Blockly.Xml.domToWorkspace(dom.documentElement || dom, targetWorkspace);
-          if (Array.isArray(ids)) result.blockIds = ids;
+          if (Array.isArray(ids)) {
+            result.blockIds = ids;
+            result.layout = (0,_agent_layout_js__WEBPACK_IMPORTED_MODULE_28__.packNewBlocks)(targetWorkspace, ids);
+          }
+        }
+
+        // 6. Costume edits. These live on the VM only, so they run after the
+        //    Blockly work and outside its undo stack.
+        const costumeTarget = () => {
+          const target = meta.targetId && vm.runtime && vm.runtime.getTargetById(meta.targetId);
+          if (!target) throw new Error('The target for this costume edit no longer exists.');
+          return target;
+        };
+        if (meta.updateCostume) {
+          const target = costumeTarget();
+          const costumes = typeof target.getCostumes === 'function' ? target.getCostumes() : [];
+          const index = Number(meta.updateCostume.index);
+          if (!Number.isInteger(index) || index < 0 || index >= costumes.length) {
+            throw new Error("No costume at index ".concat(index, "."));
+          }
+          if (meta.updateCostume.newName) target.renameCostume(index, String(meta.updateCostume.newName));
+          if (meta.updateCostume.setCurrent) target.setCostume(index);
+          result.costume = {
+            index,
+            name: costumes[index] ? costumes[index].name : ''
+          };
+        }
+        if (meta.deleteCostume) {
+          const target = costumeTarget();
+          const removed = target.deleteCostume(Number(meta.deleteCostume.index));
+          if (!removed) throw new Error('Could not delete that costume: at least one costume must remain.');
+          result.deletedCostume = removed.name;
+        }
+
+        // 7. Sprite creation/removal. Kept last because both change the editing
+        //    target, which invalidates the workspace used above.
+        if (meta.createSprite) {
+          const source = vm.runtime && vm.runtime.getTargetById(meta.createSprite.fromTargetId);
+          if (!source || source.isStage) throw new Error('The sprite to duplicate no longer exists.');
+          if (typeof vm.duplicateSprite !== 'function') throw new Error('This editor cannot duplicate sprites.');
+          await vm.duplicateSprite(source.id);
+          const created = vm.editingTarget;
+          if (created && meta.createSprite.name) vm.renameSprite(created.id, String(meta.createSprite.name));
+          result.createdSprite = created ? {
+            id: created.id,
+            name: created.getName()
+          } : null;
+        }
+        if (meta.deleteSprite) {
+          const victim = vm.runtime && vm.runtime.getTargetById(meta.deleteSprite.targetId);
+          if (!victim) throw new Error('That sprite no longer exists.');
+          if (victim.isStage) throw new Error('The stage cannot be deleted.');
+          vm.deleteSprite(victim.id);
+          result.deletedSprite = meta.deleteSprite.targetId;
         }
       } finally {
         Blockly.Events.setGroup(false);
@@ -15599,7 +16729,7 @@ const createIcon = (iconSource, className) => {
     writeQueue = next.catch(() => {});
     return next;
   };
-  (0,_agent_writer_js__WEBPACK_IMPORTED_MODULE_27__.setApplier)(applyWrite);
+  (0,_agent_writer_js__WEBPACK_IMPORTED_MODULE_26__.setApplier)(applyWrite);
 
   /**
    * Build the conversation UI.
@@ -15706,10 +16836,10 @@ const createIcon = (iconSource, className) => {
     scrathonButton.className = 'sa-agent-icon-button sa-agent-scrathon-button';
     scrathonButton.title = msg('scrathon');
     scrathonButton.setAttribute('aria-label', msg('scrathon'));
-    scrathonButton.appendChild(createIcon(_lib_tw_recolor_build_icon_exchange_svg__WEBPACK_IMPORTED_MODULE_17__["default"], 'sa-agent-scrathon-icon'));
+    scrathonButton.appendChild(createIcon(_lib_tw_recolor_build_icon_exchange_svg__WEBPACK_IMPORTED_MODULE_16__["default"], 'sa-agent-scrathon-icon'));
     scrathonButton.addEventListener('click', () => {
       if (!scrathonWindow) {
-        scrathonWindow = (0,_agent_scrathon_window_js__WEBPACK_IMPORTED_MODULE_25__.createScrathonWindow)({
+        scrathonWindow = (0,_agent_scrathon_window_js__WEBPACK_IMPORTED_MODULE_24__.createScrathonWindow)({
           vm,
           msg
         });
@@ -15740,54 +16870,10 @@ const createIcon = (iconSource, className) => {
     statusRow = document.createElement('div');
     statusRow.className = 'sa-agent-message sa-agent-message-assistant sa-agent-status-row';
     statusRow.appendChild(statusElement);
-    sessionMenu = document.createElement('details');
-    sessionMenu.className = 'sa-agent-session-menu';
-    const sessionSummary = document.createElement('summary');
-    sessionSummary.className = 'sa-agent-icon-button sa-agent-session-summary';
-    sessionSummary.appendChild(createIcon(_lib_tw_recolor_build_icon_more_svg__WEBPACK_IMPORTED_MODULE_9__["default"], 'sa-agent-icon'));
-    sessionSummary.title = msg('conversation-options');
-    sessionSummary.setAttribute('aria-label', msg('conversation-options'));
-    sessionMenu.appendChild(sessionSummary);
-    const sessionPanel = document.createElement('div');
-    sessionPanel.className = 'sa-agent-session-panel';
-    const sessionTitle = document.createElement('div');
-    sessionTitle.className = 'sa-agent-settings-label';
-    sessionTitle.textContent = msg('conversation-options');
-    sessionPanel.appendChild(sessionTitle);
-    const contextBar = document.createElement('div');
-    contextBar.className = 'sa-agent-context-bar';
-    compressButton = document.createElement('button');
-    compressButton.type = 'button';
-    compressButton.className = 'sa-agent-button sa-agent-button-secondary sa-agent-compress-button';
-    compressButton.textContent = msg('context-compress');
-    compressButton.addEventListener('click', () => {
-      sessionMenu.open = false;
-      compressContext().catch(() => {});
-    });
-    contextBar.appendChild(compressButton);
-    sessionPanel.appendChild(contextBar);
-    const permissionLabel = document.createElement('label');
-    permissionLabel.className = 'sa-agent-session-permission';
-    const permissionText = document.createElement('span');
-    permissionText.textContent = msg('conversation-auto-approve');
-    autoApproveInput = document.createElement('input');
-    autoApproveInput.className = 'sa-agent-settings-checkbox';
-    autoApproveInput.type = 'checkbox';
-    autoApproveInput.checked = autoApproveTools;
-    autoApproveInput.addEventListener('change', () => setAutoApproveTools(autoApproveInput.checked));
-    permissionLabel.appendChild(permissionText);
-    permissionLabel.appendChild(autoApproveInput);
-    sessionPanel.appendChild(permissionLabel);
-    sessionMenu.appendChild(sessionPanel);
-    actions.insertBefore(sessionMenu, newConversationButton);
-    sessionMenu.addEventListener('keydown', event => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        event.stopPropagation();
-        sessionMenu.open = false;
-        sessionSummary.focus();
-      }
-    });
+
+    // The old three-dot "conversation options" menu is gone: compressing now
+    // lives in the context dial popover, auto-approve in the settings panel.
+
     const composer = document.createElement('div');
     composer.className = 'sa-agent-composer';
     const composerCard = document.createElement('div');
@@ -15827,8 +16913,16 @@ const createIcon = (iconSource, className) => {
     modelSelectElement.title = msg('model-switch');
     modelSelectElement.setAttribute('aria-label', msg('model-switch'));
     modelSelectElement.addEventListener('change', () => {
-      config.model = modelSelectElement.value;
+      const previousModel = config.model;
+      const nextModel = modelSelectElement.value;
+      // Keep the context window in sync while it is still the old suggestion.
+      if (config.contextWindow === (0,_agent_config_js__WEBPACK_IMPORTED_MODULE_29__.suggestContextWindow)(previousModel)) {
+        config.contextWindow = (0,_agent_config_js__WEBPACK_IMPORTED_MODULE_29__.suggestContextWindow)(nextModel);
+      }
+      config.model = nextModel;
       (0,_agent_config_js__WEBPACK_IMPORTED_MODULE_29__.saveConfig)(config);
+      updateContextUsage();
+      updateContextWindowHint();
     });
     modelSelectWrapper.appendChild(modelSelectElement);
     toolbarLeft.appendChild(modelSelectWrapper);
@@ -15836,6 +16930,17 @@ const createIcon = (iconSource, className) => {
     updateModelSelector();
     const toolbarRight = document.createElement('div');
     toolbarRight.className = 'sa-agent-composer-toolbar-right';
+
+    // Which sprite the user is editing, right next to the context dial.
+    currentTargetChip = document.createElement('span');
+    currentTargetChip.className = 'sa-agent-target-chip';
+    const targetDot = document.createElement('span');
+    targetDot.className = 'sa-agent-target-chip-dot';
+    currentTargetNameElement = document.createElement('span');
+    currentTargetNameElement.className = 'sa-agent-target-chip-name';
+    currentTargetChip.appendChild(targetDot);
+    currentTargetChip.appendChild(currentTargetNameElement);
+    toolbarRight.appendChild(currentTargetChip);
     stopButton = document.createElement('button');
     stopButton.type = 'button';
     stopButton.className = 'sa-agent-button sa-agent-button-secondary sa-agent-stop-button';
@@ -15860,6 +16965,13 @@ const createIcon = (iconSource, className) => {
         config.reasoningEffort = level;
         (0,_agent_config_js__WEBPACK_IMPORTED_MODULE_29__.saveConfig)(config);
         updateRequestPreview();
+      },
+      onClose: () => {
+        if (inputElement) inputElement.focus();
+      },
+      onCompress: () => {
+        contextDial.close();
+        compressContext().catch(() => {});
       }
     });
     toolbarRight.appendChild(contextDial.element);
@@ -15898,6 +17010,7 @@ const createIcon = (iconSource, className) => {
     buildSettingsPanel();
     updateComposer();
     updateContextUsage();
+    updateCurrentTargetChip();
     resizeInput();
     updatePositionControls();
     updateConversationLayout();
@@ -15916,9 +17029,9 @@ const createIcon = (iconSource, className) => {
    */
   const isChatVisible = () => {
     if (currentPosition === POSITION_TYPES.SIDEBAR) {
-      return _ui_side_bar_side_bar_js__WEBPACK_IMPORTED_MODULE_18__["default"].isOpen() && _ui_side_bar_side_bar_js__WEBPACK_IMPORTED_MODULE_18__["default"].getActivePlugin() === PLUGIN_ID;
+      return _ui_side_bar_side_bar_js__WEBPACK_IMPORTED_MODULE_17__["default"].isOpen() && _ui_side_bar_side_bar_js__WEBPACK_IMPORTED_MODULE_17__["default"].getActivePlugin() === PLUGIN_ID;
     }
-    return _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_19__["default"].isOpen() && _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_19__["default"].getActivePlugin() === PLUGIN_ID;
+    return _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_18__["default"].isOpen() && _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_18__["default"].getActivePlugin() === PLUGIN_ID;
   };
 
   /**
@@ -15927,11 +17040,12 @@ const createIcon = (iconSource, className) => {
    */
   const openChatAt = position => {
     if (position === POSITION_TYPES.SIDEBAR) {
-      _ui_side_bar_side_bar_js__WEBPACK_IMPORTED_MODULE_18__["default"].switchTo(PLUGIN_ID);
+      _ui_side_bar_side_bar_js__WEBPACK_IMPORTED_MODULE_17__["default"].switchTo(PLUGIN_ID);
     } else {
-      _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_19__["default"].switchTo(PLUGIN_ID);
+      _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_18__["default"].switchTo(PLUGIN_ID);
     }
     updateToggleButtonState();
+    if (contextDial) contextDial.close();
     requestAnimationFrame(() => {
       resizeInput();
       scrollToBottom(true);
@@ -15943,10 +17057,11 @@ const createIcon = (iconSource, className) => {
    * @param {string} position Position.
    */
   const closeChatAt = position => {
+    if (contextDial) contextDial.close();
     if (position === POSITION_TYPES.SIDEBAR) {
-      if (_ui_side_bar_side_bar_js__WEBPACK_IMPORTED_MODULE_18__["default"].getActivePlugin() === PLUGIN_ID) _ui_side_bar_side_bar_js__WEBPACK_IMPORTED_MODULE_18__["default"].close();
-    } else if (_ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_19__["default"].getActivePlugin() === PLUGIN_ID) {
-      _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_19__["default"].close();
+      if (_ui_side_bar_side_bar_js__WEBPACK_IMPORTED_MODULE_17__["default"].getActivePlugin() === PLUGIN_ID) _ui_side_bar_side_bar_js__WEBPACK_IMPORTED_MODULE_17__["default"].close();
+    } else if (_ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_18__["default"].getActivePlugin() === PLUGIN_ID) {
+      _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_18__["default"].close();
     }
     updateToggleButtonState();
   };
@@ -16013,10 +17128,10 @@ const createIcon = (iconSource, className) => {
       });
       if (!placed) tabBar.appendChild(sidebarToggleButton);
     } else {
-      const buttonBar = _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_19__["default"].getButtonBar();
+      const buttonBar = _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_18__["default"].getButtonBar();
       if (buttonBar) buttonBar.appendChild(bottomToggleButton);
     }
-    _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_19__["default"].updateButtonBarVisibility();
+    _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_18__["default"].updateButtonBarVisibility();
     updateToggleButtonState();
   };
 
@@ -16025,8 +17140,8 @@ const createIcon = (iconSource, className) => {
    */
   const updateToggleButtonState = () => {
     if (!sidebarToggleButton || !bottomToggleButton) return;
-    const sidebarActive = _ui_side_bar_side_bar_js__WEBPACK_IMPORTED_MODULE_18__["default"].isOpen() && _ui_side_bar_side_bar_js__WEBPACK_IMPORTED_MODULE_18__["default"].getActivePlugin() === PLUGIN_ID;
-    const bottomActive = _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_19__["default"].isOpen() && _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_19__["default"].getActivePlugin() === PLUGIN_ID;
+    const sidebarActive = _ui_side_bar_side_bar_js__WEBPACK_IMPORTED_MODULE_17__["default"].isOpen() && _ui_side_bar_side_bar_js__WEBPACK_IMPORTED_MODULE_17__["default"].getActivePlugin() === PLUGIN_ID;
+    const bottomActive = _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_18__["default"].isOpen() && _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_18__["default"].getActivePlugin() === PLUGIN_ID;
     sidebarToggleButton.classList.toggle('sa-agent-toggle-active', sidebarActive);
     sidebarToggleButton.classList.toggle('is-selected', sidebarActive);
     sidebarToggleButton.setAttribute('aria-selected', sidebarActive ? 'true' : 'false');
@@ -16141,7 +17256,6 @@ const createIcon = (iconSource, className) => {
    */
   const handleDeactivate = () => {
     hideSettingsPanel();
-    if (sessionMenu) sessionMenu.open = false;
     if (positionPopup) positionPopup.style.display = 'none';
     if (positionPopupTimeout) {
       clearTimeout(positionPopupTimeout);
@@ -16172,6 +17286,7 @@ const createIcon = (iconSource, className) => {
    * Apply layout changes made in the settings.
    */
   const handleLayoutChange = async () => {
+    if (contextDial) contextDial.close();
     if (currentPosition === POSITION_TYPES.SIDEBAR && !isVSCodeLayoutEnabled()) {
       await switchPosition(POSITION_TYPES.BOTTOM);
       return;
@@ -16208,7 +17323,6 @@ const createIcon = (iconSource, className) => {
 
   /** Close the session menu when clicking outside it. */
   const handleDocumentPointerDown = event => {
-    if (sessionMenu && sessionMenu.open && !sessionMenu.contains(event.target)) sessionMenu.open = false;
     if (contextDial) contextDial.closeIfOutside(event.target);
   };
 
@@ -16251,6 +17365,7 @@ const createIcon = (iconSource, className) => {
     renderConversationList();
     renderMessages();
     updateContextUsage();
+    updateCurrentTargetChip();
     setStatus('');
   };
 
@@ -16268,6 +17383,11 @@ const createIcon = (iconSource, className) => {
     if (!runtimeProjectListenerAttached && runtime && typeof runtime.on === 'function') {
       runtime.on('PROJECT_LOADED', handleProjectLoaded);
       runtimeProjectListenerAttached = true;
+    }
+    // Sprite selection/add/delete all emit targetsUpdate.
+    if (!targetsListenerAttached && vm && typeof vm.on === 'function') {
+      vm.on('targetsUpdate', updateCurrentTargetChip);
+      targetsListenerAttached = true;
     }
   };
 
@@ -16294,7 +17414,7 @@ const createIcon = (iconSource, className) => {
     if (conversationLayoutObserver) conversationLayoutObserver.disconnect();
   };
   buildChatUI();
-  _ui_side_bar_side_bar_js__WEBPACK_IMPORTED_MODULE_18__["default"].register(PLUGIN_ID, chatContainer, {
+  _ui_side_bar_side_bar_js__WEBPACK_IMPORTED_MODULE_17__["default"].register(PLUGIN_ID, chatContainer, {
     onActivate: () => {
       if (sidebarToggleButton) {
         sidebarToggleButton.classList.add('sa-agent-toggle-active', 'is-selected');
@@ -16314,7 +17434,7 @@ const createIcon = (iconSource, className) => {
       handleDeactivate();
     }
   });
-  _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_19__["default"].register(PLUGIN_ID, chatContainer, {
+  _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_18__["default"].register(PLUGIN_ID, chatContainer, {
     onActivate: () => {
       if (bottomToggleButton) {
         bottomToggleButton.classList.add('sa-agent-toggle-active');
@@ -16379,12 +17499,22 @@ const createIcon = (iconSource, className) => {
   const handleDisabled = () => {
     tabBarWatcherActive = false;
     detachUiListeners();
+    // The VM/runtime listeners live outside the DOM registry, so drop them here
+    // and let attachUiListeners() re-add them when the addon is re-enabled.
+    if (targetsListenerAttached && vm && typeof vm.off === 'function') {
+      vm.off('targetsUpdate', updateCurrentTargetChip);
+      targetsListenerAttached = false;
+    }
+    if (runtimeProjectListenerAttached && vm && vm.runtime && typeof vm.runtime.off === 'function') {
+      vm.runtime.off('PROJECT_LOADED', handleProjectLoaded);
+      runtimeProjectListenerAttached = false;
+    }
     requestGeneration++;
     if (focusFrame) {
       cancelAnimationFrame(focusFrame);
       focusFrame = 0;
     }
-    const partial = streamingText ? streamingSanitize ? (0,_agent_dsl_js__WEBPACK_IMPORTED_MODULE_21__.replaceInternalIds)(vm, streamingText) : streamingText : '';
+    const partial = streamingText ? streamingSanitize ? (0,_agent_dsl_js__WEBPACK_IMPORTED_MODULE_20__.replaceInternalIds)(vm, streamingText) : streamingText : '';
     cancelCompression();
     cancelAllApprovals();
     commitLiveTrace(partial, false, busy ? msg('status-stopped') : '');
@@ -16400,7 +17530,7 @@ const createIcon = (iconSource, className) => {
     for (const button of [sidebarToggleButton, bottomToggleButton]) {
       if (button && button.parentNode) button.parentNode.removeChild(button);
     }
-    _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_19__["default"].updateButtonBarVisibility();
+    _ui_bottom_panel_bottom_panel_js__WEBPACK_IMPORTED_MODULE_18__["default"].updateButtonBarVisibility();
   };
 
   /**
@@ -17009,6 +18139,26 @@ let instance = null;
 // 项目加载相关的 action 类型
 const PROJECT_LOAD_ACTIONS = ['scratch-gui/project-state/DONE_CREATING_NEW', 'scratch-gui/project-state/DONE_LOADING_VM_WITH_ID', 'scratch-gui/project-state/DONE_LOADING_VM_WITHOUT_ID', 'scratch-gui/project-state/DONE_REMIXING', 'scratch-gui/project-state/START_CREATING_NEW', 'scratch-gui/project-state/START_LOADING_VM_FILE_UPLOAD'];
 
+// 代码工作区对应的 tab 索引（0 = 积木编辑工作区）
+const CODE_WORKSPACE_TAB_INDEX = 0;
+
+// 切换工作区 tab 的 action 类型
+const ACTIVATE_TAB_ACTION = 'scratch-gui/navigation/ACTIVATE_TAB';
+
+// 当前是否处于代码工作区（只有在这里才允许展开侧边栏）
+const isCodeWorkspaceActive = () => {
+  let state;
+  try {
+    state = _redux_js__WEBPACK_IMPORTED_MODULE_0__["default"].state;
+  } catch (e) {
+    // redux store 尚未初始化时保持默认行为
+    return true;
+  }
+  const editorTab = state && state.scratchGui && state.scratchGui.editorTab;
+  if (!editorTab) return true;
+  return editorTab.activeTabIndex === CODE_WORKSPACE_TAB_INDEX;
+};
+
 // 插件注册表：pluginName -> { content, callbacks }
 const pluginRegistry = new Map();
 
@@ -17052,15 +18202,18 @@ class SideBar {
 
   /**
    * 切换到指定插件
+   * @returns {boolean} 是否切换成功（非代码工作区时不允许展开，返回 false）
    */
   static switchTo(pluginName) {
+    // 只有代码工作区才允许显示插件面板
+    if (!isCodeWorkspaceActive()) return false;
     if (!instance) {
       instance = new SideBarInternal();
     }
     const plugin = pluginRegistry.get(pluginName);
     if (!plugin) {
       console.warn("SideBar: Plugin \"".concat(pluginName, "\" not registered"));
-      return;
+      return false;
     }
 
     // 如果当前有活动插件，先停用它
@@ -17080,6 +18233,7 @@ class SideBar {
     if (plugin.callbacks.onActivate) {
       plugin.callbacks.onActivate();
     }
+    return true;
   }
 
   /**
@@ -17103,6 +18257,8 @@ class SideBar {
    * 打开侧边栏（保持当前内容）
    */
   static open() {
+    // 只有代码工作区才允许展开
+    if (!isCodeWorkspaceActive()) return;
     if (!instance) {
       instance = new SideBarInternal();
     }
@@ -17262,18 +18418,21 @@ class SideBarInternal {
     this._boundHandleProjectLoad = e => {
       const action = e.detail.action;
       if (PROJECT_LOAD_ACTIONS.includes(action.type) && this.isOpen()) {
-        // 调用当前活动插件的 onDeactivate 回调
-        if (activePlugin) {
-          const plugin = pluginRegistry.get(activePlugin);
-          if (plugin && plugin.callbacks.onDeactivate) {
-            plugin.callbacks.onDeactivate();
-          }
-          activePlugin = null;
-        }
+        this._deactivateActivePlugin();
         this.close();
       }
     };
     _redux_js__WEBPACK_IMPORTED_MODULE_0__["default"].addEventListener('statechanged', this._boundHandleProjectLoad);
+
+    // 仅允许在代码工作区展开侧边栏：切到其它工作区 tab 时自动收起并停用当前插件
+    this._boundHandleTabChange = e => {
+      const action = e.detail.action;
+      if (action.type === ACTIVATE_TAB_ACTION && !isCodeWorkspaceActive() && this.isOpen()) {
+        this._deactivateActivePlugin();
+        this.close();
+      }
+    };
+    _redux_js__WEBPACK_IMPORTED_MODULE_0__["default"].addEventListener('statechanged', this._boundHandleTabChange);
 
     // 全局角落检测
     this._boundGlobalMouseMove = e => {
@@ -17306,6 +18465,18 @@ class SideBarInternal {
     document.addEventListener('mousemove', this._boundGlobalMouseMove);
     document.addEventListener('mousedown', this._boundGlobalMouseDown);
     document.addEventListener('mouseup', this._boundGlobalMouseUp);
+  }
+
+  /**
+   * 停用当前活动插件并清除活动标记
+   */
+  _deactivateActivePlugin() {
+    if (!activePlugin) return;
+    const plugin = pluginRegistry.get(activePlugin);
+    if (plugin && plugin.callbacks.onDeactivate) {
+      plugin.callbacks.onDeactivate();
+    }
+    activePlugin = null;
   }
 
   /**
@@ -17461,6 +18632,10 @@ class SideBarInternal {
       _redux_js__WEBPACK_IMPORTED_MODULE_0__["default"].removeEventListener('statechanged', this._boundHandleProjectLoad);
       this._boundHandleProjectLoad = null;
     }
+    if (this._boundHandleTabChange) {
+      _redux_js__WEBPACK_IMPORTED_MODULE_0__["default"].removeEventListener('statechanged', this._boundHandleTabChange);
+      this._boundHandleTabChange = null;
+    }
     if (this.element && this.element.parentNode) {
       this.element.parentNode.removeChild(this.element);
     }
@@ -17497,6 +18672,8 @@ class SideBarInternal {
     }
   }
   open() {
+    // 仅允许在代码工作区展开
+    if (!isCodeWorkspaceActive()) return;
     if (!document.contains(this.element)) {
       const tabList = getTabList();
       if (tabList && tabList.parentNode) {
@@ -20461,9 +21638,9 @@ button:hover .sa-agent-scrathon-icon {
 }
 
 .sa-agent-dial-bar-segment {
-  flex-basis: 0;
+  flex: 0 0 auto;
   height: 100%;
-  transition: flex-grow 0.35s ease;
+  transition: width 0.35s ease;
 }
 
 .sa-agent-dial-bar-system {
@@ -20537,10 +21714,39 @@ button:hover .sa-agent-scrathon-icon {
   top: 0;
   bottom: 0;
   left: 0;
+  z-index: 1;
   width: calc(20px + (100% - 20px) * var(--sa-agent-slider-value, 0));
   border-radius: 999px;
   background: var(--sa-agent-slider-color, #12b886);
   pointer-events: none;
+}
+
+/* Only the snap-to-stop animation, never the drag itself. */
+.sa-agent-dial-slider-track.is-snapping .sa-agent-dial-slider-fill {
+  transition: width 0.16s ease;
+}
+
+/* Light dots marking the four stops. */
+.sa-agent-dial-slider-markers {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  /* Aligned with the thumb centre travel: 4px inset + half thumb on each side. */
+  left: 10px;
+  right: 10px;
+  z-index: 2;
+  pointer-events: none;
+}
+
+.sa-agent-dial-marker {
+  position: absolute;
+  top: 50%;
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.85);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.08);
+  transform: translate(-50%, -50%);
 }
 
 .sa-agent-dial-slider {
@@ -20551,6 +21757,7 @@ button:hover .sa-agent-scrathon-icon {
   /* Horizontal inset so the thumb never touches the rounded ends. Inset via
      the box model because range inputs handle padding inconsistently. */
   left: 4px;
+  z-index: 3;
   box-sizing: border-box;
   width: calc(100% - 8px);
   height: 20px;
@@ -20690,7 +21897,83 @@ button:hover .sa-agent-scrathon-icon {
   max-height: 220px;
   margin-top: 8px;
 }
-`, "",{"version":3,"sources":["webpack://./src/addons/addons/astras-copilot/agent.css"],"names":[],"mappings":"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","sourcesContent":[".sa-agent-container {\n  display: flex;\n  flex-direction: column;\n  width: 100%;\n  height: 100%;\n  min-height: 0;\n  overflow: hidden;\n  color: var(--text-primary);\n  background: var(--ui-white);\n  box-sizing: border-box;\n}\n\n.addons-side-bar .sa-agent-container {\n  margin: 0;\n}\n\n.addons-bottom-panel .sa-agent-container {\n  width: calc(100% + 20px);\n  height: calc(100% + 20px);\n  margin: -10px;\n}\n\n.sa-agent-header {\n  position: relative;\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  flex-shrink: 0;\n  padding: 6px 8px 6px 12px;\n  border-bottom: 1px solid var(--ui-black-transparent);\n  background: var(--ui-white);\n}\n\n.sa-agent-heading {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  min-width: 0;\n  font-size: 13px;\n  font-weight: bold;\n}\n\n.sa-agent-heading-text {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.sa-agent-header-actions {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  flex-shrink: 0;\n}\n\n.sa-agent-session-menu {\n  position: static;\n}\n\n.sa-agent-session-summary {\n  list-style: none;\n  cursor: pointer;\n}\n\n.sa-agent-session-summary .sa-agent-icon {\n  width: 16px;\n  height: 16px;\n}\n\n.sa-agent-session-summary::-webkit-details-marker {\n  display: none;\n}\n\n.sa-agent-session-panel {\n  position: absolute;\n  z-index: 20;\n  top: calc(100% + 6px);\n  right: 8px;\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n  box-sizing: border-box;\n  width: 240px;\n  max-width: calc(100% - 16px);\n  max-height: min(320px, 55vh);\n  overflow: auto;\n  padding: 12px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 8px;\n  background: var(--ui-white);\n  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.15);\n}\n\n.sa-agent-session-permission {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 12px;\n  font-size: 12px;\n  cursor: pointer;\n}\n\n.sa-agent-conversation-toggle {\n  flex-shrink: 0;\n}\n\n.sa-agent-container.sa-agent-wide .sa-agent-conversation-toggle {\n  display: none;\n}\n\n.sa-agent-icon,\n.sa-agent-conversation-toggle-icon,\n.sa-agent-new-chat-button-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\n.sa-agent-icon-button:hover .sa-agent-icon,\n.sa-agent-icon-button:hover .sa-agent-conversation-toggle-icon,\n.sa-agent-icon-button:hover .sa-agent-new-chat-button-icon {\n  filter: none !important;\n}\n\n.sa-agent-content {\n  position: relative;\n  display: flex;\n  flex: 1;\n  min-height: 0;\n  overflow: hidden;\n}\n\n.sa-agent-main {\n  display: flex;\n  flex: 1;\n  flex-direction: column;\n  min-width: 0;\n  min-height: 0;\n}\n\n.sa-agent-conversation-pane {\n  display: none;\n  flex-direction: column;\n  flex-shrink: 0;\n  width: 200px;\n  min-height: 0;\n  border-right: 1px solid var(--ui-black-transparent);\n  background: var(--ui-white);\n}\n\n.sa-agent-container.sa-agent-wide .sa-agent-conversation-pane {\n  display: flex;\n}\n\n.sa-agent-container.sa-agent-narrow.sa-agent-conversation-open .sa-agent-conversation-pane {\n  display: flex;\n  position: absolute;\n  inset: 0;\n  z-index: 10;\n  width: 100%;\n  border-right: 0;\n}\n\n.sa-agent-conversation-pane-header {\n  display: flex;\n  align-items: center;\n  flex-shrink: 0;\n  padding: 8px 10px;\n  border-bottom: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-conversation-pane-title {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  font-size: 11px;\n  font-weight: bold;\n  opacity: 0.65;\n}\n\n.sa-agent-conversation-list {\n  position: relative;\n  flex: 1;\n  min-height: 0;\n  overflow-y: auto;\n  overflow-x: hidden;\n  padding: 6px;\n  display: flex;\n  flex-direction: column;\n  gap: 2px;\n}\n\n.sa-agent-conversation-item {\n  display: flex;\n  align-items: center;\n  gap: 2px;\n  min-width: 0;\n  border-radius: 4px;\n}\n\n.sa-agent-conversation-item:hover {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-conversation-item-active {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-conversation-item-confirming {\n  flex-wrap: wrap;\n}\n\n.sa-agent-delete-confirm {\n  flex: 0 0 100%;\n  box-sizing: border-box;\n  padding: 8px;\n  border-top: 1px solid var(--ui-black-transparent);\n  font-size: 11px;\n  line-height: 1.5;\n  overflow-wrap: anywhere;\n}\n\n.sa-agent-delete-actions {\n  display: flex;\n  justify-content: flex-end;\n  gap: 6px;\n  margin-top: 8px;\n}\n\n.sa-agent-delete-accept {\n  color: #d93025;\n}\n\n.sa-agent-conversation-item-title {\n  flex: 1;\n  min-width: 0;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  padding: 6px 4px 6px 8px;\n  border: 0;\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 12px;\n  text-align: left;\n}\n\n.sa-agent-conversation-item-active .sa-agent-conversation-item-title {\n  font-weight: bold;\n}\n\n.sa-agent-conversation-item-actions {\n  display: flex;\n  align-items: center;\n  flex-shrink: 0;\n  opacity: 0.65;\n}\n\n.sa-agent-conversation-item:hover .sa-agent-conversation-item-actions,\n.sa-agent-conversation-item:focus-within .sa-agent-conversation-item-actions {\n  opacity: 1;\n}\n\n.sa-agent-conversation-action {\n  box-sizing: border-box;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 22px;\n  height: 22px;\n  padding: 0;\n  border: 0;\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 12px;\n  line-height: 1;\n}\n\n.sa-agent-conversation-action:hover {\n  background: var(--ui-black-transparent);\n}\n\n.sa-agent-conversation-action-icon {\n  width: 14px;\n  height: 14px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\n.sa-agent-conversation-action:hover .sa-agent-conversation-action-icon {\n  filter: none !important;\n}\n\n.sa-agent-conversation-rename {\n  box-sizing: border-box;\n  flex: 1;\n  min-width: 0;\n  height: 24px;\n  margin: 2px 0;\n  padding: 0 6px;\n  border: 1px solid var(--looks-secondary);\n  border-radius: 4px;\n  outline: none;\n  color: var(--text-primary);\n  background: var(--ui-white);\n  font-family: inherit;\n  font-size: 12px;\n}\n\n.sa-agent-icon-button {\n  box-sizing: border-box;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 24px;\n  height: 24px;\n  padding: 0;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 14px;\n  line-height: 1;\n  transition: none;\n}\n\n.sa-agent-icon-button:hover:not(:disabled) {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-icon-button:disabled {\n  opacity: 0.35;\n  cursor: not-allowed;\n}\n\n.sa-agent-settings-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\nbutton:hover .sa-agent-settings-icon {\n  filter: none !important;\n}\n\n.sa-agent-scrathon-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\nbutton:hover .sa-agent-scrathon-icon {\n  filter: none !important;\n}\n\n.sa-agent-position-switch {\n  position: relative;\n  display: flex;\n  align-items: center;\n}\n\n.sa-agent-rotate-button {\n  box-sizing: border-box;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 24px;\n  height: 24px;\n  min-width: 24px;\n  padding: 0;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 12px;\n  line-height: 1;\n  transition: none;\n}\n\n.sa-agent-rotate-button:hover {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-rotate-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\n.sa-agent-rotate-button:hover .sa-agent-rotate-icon {\n  filter: none !important;\n}\n\n.sa-agent-position-popup {\n  position: absolute;\n  top: 100%;\n  right: 0;\n  z-index: 20;\n  display: none;\n  flex-direction: column;\n  gap: 2px;\n  min-width: 132px;\n  margin-top: 4px;\n  padding: 4px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 6px;\n  background: var(--ui-white);\n  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);\n}\n\n.sa-agent-popup-button {\n  box-sizing: border-box;\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  width: 100%;\n  padding: 6px 10px;\n  border: 0;\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 12px;\n  text-align: left;\n  transition: none;\n}\n\n.sa-agent-popup-button:hover:not(:disabled) {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-popup-button:disabled {\n  opacity: 0.35;\n  cursor: not-allowed;\n}\n\n.sa-agent-popup-button.sa-agent-position-active {\n  color: var(--looks-secondary);\n  background: var(--ui-primary-transparent);\n  font-weight: bold;\n}\n\n.sa-agent-popup-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\n.sa-agent-popup-button:hover .sa-agent-popup-icon,\n.sa-agent-popup-button.sa-agent-position-active .sa-agent-popup-icon {\n  filter: none !important;\n}\n\n.sa-agent-messages {\n  flex: 1;\n  min-height: 0;\n  overflow-y: auto;\n  overflow-x: hidden;\n  padding: 12px;\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n}\n\n.addons-bottom-panel .sa-agent-messages,\n.addons-bottom-panel .sa-agent-composer {\n  box-sizing: border-box;\n  width: 100%;\n  max-width: 960px;\n  align-self: center;\n}\n\n.sa-agent-welcome {\n  margin: auto;\n  padding: 16px;\n  max-width: 420px;\n  text-align: center;\n  color: var(--text-primary);\n}\n\n.sa-agent-welcome-title {\n  margin-bottom: 8px;\n  font-size: 16px;\n  font-weight: bold;\n}\n\n.sa-agent-welcome-text {\n  font-size: 12px;\n  line-height: 1.5;\n  opacity: 0.8;\n}\n\n.sa-agent-message {\n  display: flex;\n  flex-direction: column;\n  max-width: 100%;\n  min-width: 0;\n  flex-shrink: 0;\n  gap: 6px;\n}\n\n.sa-agent-message-user {\n  align-items: flex-end;\n}\n\n.sa-agent-message-assistant {\n  align-items: flex-start;\n}\n\n.sa-agent-message-role {\n  margin: 0 4px 4px;\n  font-size: 10px;\n  font-weight: bold;\n  opacity: 0.65;\n}\n\n.sa-agent-bubble {\n  box-sizing: border-box;\n  min-width: 0;\n  max-width: 92%;\n  padding: 8px 10px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 8px;\n  font-size: 12px;\n  line-height: 1.5;\n  overflow-wrap: anywhere;\n}\n\n.sa-agent-message-user .sa-agent-bubble {\n  color: #ffffff;\n  background: var(--looks-secondary);\n  border-color: transparent;\n  border-bottom-right-radius: 2px;\n}\n\n.sa-agent-user-actions {\n  display: flex;\n  align-items: center;\n  gap: 3px;\n  margin-top: 3px;\n  opacity: 0.5;\n  transition: opacity 0.15s ease;\n}\n\n.sa-agent-message-user:hover .sa-agent-user-actions,\n.sa-agent-user-actions:focus-within {\n  opacity: 1;\n}\n\n.sa-agent-user-action-btn {\n  box-sizing: border-box;\n  display: inline-flex;\n  align-items: center;\n  gap: 3px;\n  height: 20px;\n  padding: 0 5px;\n  border: 1px solid transparent;\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 11px;\n  line-height: 1;\n  white-space: nowrap;\n  user-select: none;\n  transition: all 0.15s ease;\n}\n\n.sa-agent-user-action-btn:hover:not(:disabled) {\n  background: var(--ui-primary-transparent);\n  border-color: var(--ui-black-transparent);\n}\n\n.sa-agent-user-action-btn:active:not(:disabled) {\n  transform: scale(0.96);\n}\n\n.sa-agent-user-action-btn:disabled {\n  opacity: 0.4;\n  cursor: not-allowed;\n}\n\n.sa-agent-user-action-icon {\n  width: 12px;\n  height: 12px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.15s ease;\n}\n\n.sa-agent-user-action-btn:hover:not(:disabled) .sa-agent-user-action-icon {\n  filter: none !important;\n}\n\n.sa-agent-message-assistant .sa-agent-bubble {\n  color: var(--text-primary);\n  background: var(--ui-primary-transparent);\n  border-bottom-left-radius: 2px;\n}\n\n.sa-agent-text {\n  white-space: pre-wrap;\n}\n\n.sa-agent-streaming-bubble {\n  white-space: normal;\n}\n\n.sa-agent-streaming-bubble::after {\n  content: none;\n}\n\n.sa-agent-streaming-bubble .sa-agent-md > :last-child::after {\n  content: '▍';\n  margin-left: 1px;\n  opacity: 0.6;\n  animation: sa-agent-blink 1s steps(2, start) infinite;\n}\n\n@keyframes sa-agent-blink {\n  to {\n    visibility: hidden;\n  }\n}\n\n.sa-agent-md {\n  font-size: 12px;\n  line-height: 1.5;\n  white-space: normal;\n}\n\n.sa-agent-md > :first-child {\n  margin-top: 0;\n}\n\n.sa-agent-md > :last-child {\n  margin-bottom: 0;\n}\n\n.sa-agent-md p {\n  margin: 0 0 8px;\n  font-size: 12px;\n  line-height: 1.5;\n}\n\n.sa-agent-md h1,\n.sa-agent-md h2,\n.sa-agent-md h3,\n.sa-agent-md h4,\n.sa-agent-md h5,\n.sa-agent-md h6 {\n  margin: 12px 0 6px;\n  font-weight: bold;\n  line-height: 1.25;\n}\n\n.sa-agent-md h1 {\n  font-size: 16px;\n}\n\n.sa-agent-md h2 {\n  font-size: 15px;\n}\n\n.sa-agent-md h3 {\n  font-size: 14px;\n}\n\n.sa-agent-md h4 {\n  font-size: 13px;\n}\n\n.sa-agent-md h5,\n.sa-agent-md h6 {\n  font-size: 12px;\n}\n\n.sa-agent-md ul,\n.sa-agent-md ol {\n  margin: 4px 0 8px;\n  padding-left: 20px;\n  font-size: 12px;\n  line-height: 1.5;\n}\n\n.sa-agent-md li {\n  margin: 3px 0;\n  font-size: 12px;\n  line-height: 1.5;\n}\n\n.sa-agent-md blockquote {\n  margin: 6px 0;\n  padding: 2px 8px;\n  border-left: 3px solid var(--ui-black-transparent);\n  font-size: 12px;\n  line-height: 1.5;\n  opacity: 0.85;\n}\n\n.sa-agent-md a {\n  color: var(--looks-secondary);\n  text-decoration: underline;\n}\n\n.sa-agent-md code {\n  padding: 1px 4px;\n  border-radius: 3px;\n  background: rgba(0, 0, 0, 0.08);\n  font-family: 'Courier New', monospace;\n  font-size: 11px;\n  line-height: 1.4;\n}\n\n.sa-agent-md pre code {\n  padding: 0;\n  background: transparent;\n  font-size: inherit;\n}\n\n.sa-agent-message-user .sa-agent-md code {\n  background: rgba(0, 0, 0, 0.18);\n}\n\n.sa-agent-message-user .sa-agent-md a {\n  color: #ffffff;\n}\n\n.sa-agent-md-rule {\n  margin: 8px 0;\n  border: 0;\n  border-top: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-code {\n  max-width: 100%;\n  margin: 6px 0;\n  padding: 8px;\n  overflow-x: auto;\n  border-radius: 4px;\n  background: rgba(0, 0, 0, 0.08);\n  font-family: 'Courier New', monospace;\n  font-size: 11px;\n  line-height: 1.5;\n  white-space: pre;\n}\n\n.sa-agent-message-user .sa-agent-code {\n  background: rgba(0, 0, 0, 0.16);\n}\n\n.sa-agent-trace {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  width: 92%;\n  max-width: 640px;\n  min-width: 0;\n  margin: 2px 0 8px;\n  font-size: 11px;\n  line-height: 1.4;\n}\n\n.sa-agent-tool-stack {\n  min-width: 0;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 7px;\n  background: var(--ui-white);\n}\n\n.sa-agent-tool-stack-multiple:not([open]) {\n  margin-bottom: 6px;\n  box-shadow:\n    0 3px 0 -1px var(--ui-white),\n    0 3px 0 var(--ui-black-transparent),\n    0 6px 0 -1px var(--ui-white),\n    0 6px 0 var(--ui-black-transparent);\n}\n\n.sa-agent-tool-stack-summary {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  padding: 7px 9px;\n  cursor: pointer;\n  list-style: none;\n}\n\n.sa-agent-tool-stack-summary::-webkit-details-marker {\n  display: none;\n}\n\n.sa-agent-tool-stack-summary::before {\n  content: '▸';\n  flex-shrink: 0;\n}\n\n.sa-agent-tool-stack[open] > .sa-agent-tool-stack-summary::before {\n  content: '▾';\n}\n\n.sa-agent-tool-stack-summary > span:first-of-type {\n  flex-shrink: 0;\n}\n\n.sa-agent-tool-stack-state {\n  min-width: 0;\n  margin-left: auto;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  opacity: 0.65;\n}\n\n.sa-agent-tool-stack-body {\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n  padding: 0 6px 6px;\n}\n\n.sa-agent-reasoning {\n  box-sizing: border-box;\n  width: 92%;\n  min-width: 0;\n  border-left: 2px solid var(--ui-black-transparent);\n  padding-left: 10px;\n  font-size: 11px;\n  line-height: 1.5;\n}\n\n.sa-agent-reasoning > summary {\n  padding: 4px 0;\n  cursor: pointer;\n  opacity: 0.75;\n}\n\n.sa-agent-reasoning-body {\n  max-height: 280px;\n  overflow: auto;\n  padding: 6px 0;\n  overflow-wrap: anywhere;\n  opacity: 0.85;\n}\n\n.sa-agent-tool-row {\n  overflow: hidden;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 6px;\n  background: rgba(0, 0, 0, 0.03);\n}\n\n.sa-agent-tool {\n  display: block;\n}\n\n.sa-agent-tool-summary {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  padding: 5px 8px;\n  cursor: pointer;\n  list-style: none;\n}\n\n.sa-agent-tool-summary::-webkit-details-marker {\n  display: none;\n}\n\n.sa-agent-tool-summary::marker {\n  content: '';\n}\n\n.sa-agent-tool-name {\n  min-width: 0;\n  overflow: hidden;\n  font-weight: bold;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.sa-agent-tool-status {\n  flex-shrink: 0;\n  opacity: 0.7;\n}\n\n.sa-agent-tool-expand,\n.sa-agent-tool-collapse {\n  flex-shrink: 0;\n  margin-left: auto;\n  opacity: 0.55;\n}\n\n.sa-agent-tool-collapse {\n  display: none;\n}\n\n.sa-agent-tool[open] .sa-agent-tool-expand {\n  display: none;\n}\n\n.sa-agent-tool[open] .sa-agent-tool-collapse {\n  display: inline;\n}\n\n.sa-agent-tool-body {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  padding: 6px 8px 8px;\n  border-top: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-tool-line {\n  overflow-wrap: anywhere;\n}\n\n.sa-agent-tool-line-label {\n  margin-right: 4px;\n  font-weight: bold;\n  opacity: 0.6;\n}\n\n.sa-agent-tool-approval {\n  display: flex;\n  flex-direction: column;\n  align-items: stretch;\n  gap: 6px;\n  padding: 6px 8px;\n  border-top: 1px solid var(--ui-black-transparent);\n  background: rgba(0, 0, 0, 0.04);\n}\n\n.sa-agent-tool-approval-controls {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 6px;\n}\n\n.sa-agent-tool-approval-hint {\n  flex: 1 1 140px;\n  min-width: 0;\n  opacity: 0.75;\n}\n\n.sa-agent-tool-approval-button {\n  flex-shrink: 0;\n  padding: 3px 8px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  background: var(--ui-white);\n  color: var(--text-primary);\n  font-size: 11px;\n  cursor: pointer;\n}\n\n.sa-agent-tool-approval-button:hover {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-tool-allow {\n  border-color: var(--looks-secondary);\n  background: var(--looks-secondary);\n  color: #ffffff;\n}\n\n.sa-agent-tool-allow:hover {\n  background: var(--looks-secondary);\n  opacity: 0.9;\n}\n\n.sa-agent-tool-allow-all {\n  border-style: dashed;\n}\n\n/* Standalone Code Edit & Side-by-Side Split Diff */\n.sa-agent-code-edit {\n  display: flex;\n  flex-direction: column;\n  width: 100%;\n  box-sizing: border-box;\n  margin: 6px 0 10px 0;\n  border: none;\n  background: transparent;\n  font-family: Consolas, Monaco, 'Courier New', monospace;\n  font-size: 11px;\n}\n\n.sa-agent-code-edit-header {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  padding: 4px 0 6px 0;\n  font-size: 11px;\n  font-weight: 700;\n  color: var(--text-primary);\n  font-family: Consolas, Monaco, 'Courier New', monospace;\n  user-select: none;\n}\n\n.sa-agent-code-edit-title {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n}\n\n.sa-agent-code-edit-label {\n  color: var(--text-primary);\n  letter-spacing: 0.5px;\n}\n\n.sa-agent-code-edit-arrow {\n  color: var(--looks-secondary, #4c97ff);\n  font-weight: bold;\n}\n\n.sa-agent-code-edit-target {\n  color: var(--looks-secondary, #4c97ff);\n}\n\n.sa-agent-code-edit-meta {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n}\n\n.sa-agent-code-edit-stats {\n  display: flex;\n  gap: 6px;\n  font-weight: bold;\n  font-size: 11px;\n}\n\n.sa-agent-code-edit-status {\n  display: inline-block;\n  padding: 1px 6px;\n  border-radius: 4px;\n  font-size: 10px;\n  font-weight: bold;\n  text-transform: capitalize;\n}\n\n.sa-agent-code-edit-status.sa-agent-status-ok {\n  background: rgba(46, 160, 67, 0.15);\n  color: #2e9e4f;\n}\n\n.sa-agent-code-edit-status.sa-agent-status-awaiting {\n  background: rgba(217, 119, 6, 0.15);\n  color: #d97706;\n}\n\n.sa-agent-code-edit-status.sa-agent-status-denied,\n.sa-agent-code-edit-status.sa-agent-status-error {\n  background: rgba(207, 34, 46, 0.15);\n  color: #cf222e;\n}\n\n.sa-agent-code-edit-content {\n  width: 100%;\n  max-height: 420px;\n  overflow-y: auto;\n  overflow-x: hidden;\n  border-radius: 4px;\n  background: transparent;\n}\n\n.sa-agent-split-table {\n  display: flex;\n  flex-direction: column;\n  width: 100%;\n  min-width: 100%;\n}\n\n.sa-agent-split-row {\n  display: flex;\n  align-items: stretch;\n  width: 100%;\n  min-height: 20px;\n  line-height: 20px;\n  font-family: Consolas, Monaco, 'Courier New', monospace;\n  font-size: 11px;\n  border-radius: 2px;\n}\n\n.sa-agent-split-row:hover {\n  background-color: rgba(0, 0, 0, 0.03);\n}\n\n.sa-agent-split-left {\n  flex: 1;\n  min-width: 0;\n  box-sizing: border-box;\n  display: flex;\n  align-items: flex-start;\n  padding: 0 4px 0 0;\n  border-radius: 2px 0 0 2px;\n}\n\n.sa-agent-split-divider {\n  width: 16px;\n  min-width: 16px;\n  flex-shrink: 0;\n  text-align: center;\n  user-select: none;\n  color: var(--text-primary);\n  opacity: 0.35;\n  font-weight: 300;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n}\n\n.sa-agent-split-right {\n  flex: 1;\n  min-width: 0;\n  box-sizing: border-box;\n  display: flex;\n  align-items: flex-start;\n  padding: 0 0 0 4px;\n  border-radius: 0 2px 2px 0;\n}\n\n.sa-agent-split-mark {\n  width: 14px;\n  min-width: 14px;\n  flex-shrink: 0;\n  text-align: center;\n  user-select: none;\n  font-weight: bold;\n}\n\n.sa-agent-split-mark.is-add {\n  color: #2e9e4f;\n}\n\n.sa-agent-split-mark.is-mod {\n  color: #0969da;\n}\n\n.sa-agent-split-mark.is-del {\n  color: #cf222e;\n}\n\n.sa-agent-split-lineno {\n  width: 26px;\n  min-width: 26px;\n  flex-shrink: 0;\n  text-align: right;\n  padding-right: 6px;\n  user-select: none;\n  color: var(--text-primary);\n  opacity: 0.4;\n  font-size: 10px;\n}\n\n/* Wrap long lines inside each column so the center divider, row backgrounds\n   and line numbers stay aligned even in a narrow chat panel. */\n.sa-agent-split-text {\n  flex: 1;\n  min-width: 0;\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n  tab-size: 4;\n  color: var(--text-primary);\n}\n\n.sa-agent-split-left.is-del {\n  background-color: rgba(248, 81, 73, 0.15);\n}\n\n.sa-agent-split-left.is-del .sa-agent-split-lineno {\n  color: #cf222e;\n  opacity: 0.8;\n}\n\n.sa-agent-split-right.is-add {\n  background-color: rgba(46, 160, 67, 0.15);\n}\n\n.sa-agent-split-right.is-mod {\n  background-color: rgba(9, 105, 218, 0.12);\n}\n\n.sa-agent-split-hunk-header {\n  padding: 2px 4px;\n  color: var(--text-primary);\n  opacity: 0.55;\n  font-size: 10px;\n  user-select: none;\n  margin: 2px 0;\n}\n\n.sa-agent-code-edit-script-title {\n  padding: 4px 0 2px 0;\n  font-weight: 600;\n  font-size: 10px;\n  color: var(--text-primary);\n  opacity: 0.75;\n}\n\n.sa-agent-code-edit-approval {\n  margin-top: 6px;\n  padding: 6px 0;\n}\n\n.sa-agent-code-edit-empty {\n  padding: 6px 0;\n  opacity: 0.5;\n  font-style: italic;\n  font-size: 11px;\n}\n\n.sa-agent-code-edit-error {\n  margin-top: 4px;\n  padding: 4px 6px;\n  border-radius: 4px;\n  background: rgba(207, 34, 46, 0.1);\n  color: #cf222e;\n  font-size: 11px;\n}\n\n/* Diff Review Card */\n.sa-agent-diff-card {\n  display: flex;\n  flex-direction: column;\n  width: 100%;\n  box-sizing: border-box;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 6px;\n  overflow: hidden;\n  background: var(--ui-white);\n  font-family: Consolas, Monaco, 'Courier New', monospace;\n  font-size: 11px;\n}\n\n.sa-agent-diff-header {\n  display: flex;\n  flex-wrap: wrap;\n  justify-content: space-between;\n  align-items: center;\n  gap: 4px;\n  padding: 4px 8px;\n  background: rgba(0, 0, 0, 0.04);\n  border-bottom: 1px solid var(--ui-black-transparent);\n  font-size: 11px;\n  font-weight: 600;\n}\n\n.sa-agent-diff-title {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n}\n\n.sa-agent-diff-target-badge {\n  display: inline-block;\n  padding: 1px 6px;\n  border-radius: 4px;\n  background: var(--ui-primary-transparent);\n  color: var(--looks-secondary);\n  font-size: 10px;\n  font-weight: bold;\n}\n\n.sa-agent-diff-header-text {\n  color: var(--text-primary);\n}\n\n.sa-agent-diff-stats {\n  display: flex;\n  gap: 6px;\n  font-weight: bold;\n  font-size: 11px;\n}\n\n.sa-agent-diff-stat-add {\n  color: #2e9e4f;\n}\n\n.sa-agent-diff-stat-del {\n  color: #cf222e;\n}\n\n.sa-agent-diff-view-toggle {\n  display: inline-flex;\n  overflow: hidden;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n}\n\n.sa-agent-diff-view-button {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 24px;\n  height: 22px;\n  padding: 0;\n  border: 0;\n  border-right: 1px solid var(--ui-black-transparent);\n  color: var(--text-primary);\n  background: transparent;\n  opacity: 0.55;\n  cursor: pointer;\n}\n\n.sa-agent-diff-view-icon {\n  width: 14px;\n  height: 14px;\n  filter: none;\n}\n\n.sa-agent-diff-view-button:last-child {\n  border-right: 0;\n}\n\n.sa-agent-diff-view-button:hover {\n  background: var(--ui-primary-transparent);\n  opacity: 0.85;\n}\n\n.sa-agent-diff-view-button.is-active {\n  color: var(--looks-secondary);\n  background: var(--ui-primary-transparent);\n  opacity: 1;\n}\n\n.sa-agent-blocks-view {\n  display: none;\n  box-sizing: border-box;\n  max-height: 460px;\n  padding: 8px;\n  overflow: auto;\n  background: var(--ui-white);\n}\n\n.sa-agent-blocks-grid {\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n}\n\n.sa-agent-blocks-section {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  min-width: 0;\n}\n\n.sa-agent-blocks-label {\n  font-size: 10px;\n  font-weight: bold;\n  opacity: 0.8;\n}\n\n.sa-agent-blocks-section.is-before .sa-agent-blocks-label {\n  color: #cf222e;\n}\n\n.sa-agent-blocks-section.is-after .sa-agent-blocks-label {\n  color: #2e9e4f;\n}\n\n.sa-agent-blocks-svg {\n  max-width: 100%;\n  height: auto;\n}\n\n.sa-agent-blocks-empty,\n.sa-agent-blocks-error {\n  font-size: 11px;\n  line-height: 1.4;\n  opacity: 0.75;\n}\n\n.sa-agent-blocks-error {\n  color: #cf222e;\n  overflow-wrap: anywhere;\n}\n\n.sa-agent-blocks-fallback {\n  max-height: 220px;\n  margin: 4px 0 0;\n  padding: 8px;\n  overflow: auto;\n  border-radius: 4px;\n  background: rgba(0, 0, 0, 0.08);\n  font-family: 'Courier New', monospace;\n  font-size: 11px;\n  white-space: pre;\n}\n\n.sa-agent-diff-body {\n  max-height: 220px;\n  overflow-y: auto;\n  overflow-x: auto;\n  background: var(--ui-white);\n}\n\n.sa-agent-diff-script {\n  border-bottom: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-diff-script:last-child {\n  border-bottom: none;\n}\n\n.sa-agent-diff-script-header {\n  display: flex;\n  justify-content: space-between;\n  align-items: center;\n  padding: 3px 8px;\n  background: rgba(0, 0, 0, 0.02);\n  border-bottom: 1px solid rgba(0, 0, 0, 0.03);\n  font-weight: 600;\n  font-size: 11px;\n  color: var(--text-primary);\n}\n\n.sa-agent-diff-script-badge {\n  font-size: 9px;\n  padding: 1px 4px;\n  border-radius: 3px;\n  font-weight: bold;\n}\n\n.sa-agent-diff-script-badge.is-new {\n  background: rgba(46, 160, 67, 0.18);\n  color: #2e9e4f;\n}\n\n.sa-agent-diff-script-badge.is-delete {\n  background: rgba(207, 34, 46, 0.18);\n  color: #cf222e;\n}\n\n.sa-agent-diff-script-badge.is-modified {\n  background: rgba(9, 105, 218, 0.18);\n  color: #0969da;\n}\n\n.sa-agent-diff-lines {\n  display: flex;\n  flex-direction: column;\n}\n\n.sa-agent-diff-hunk-header {\n  padding: 2px 8px;\n  background: rgba(9, 105, 218, 0.08);\n  color: var(--text-primary);\n  opacity: 0.65;\n  font-size: 10px;\n  border-top: 1px solid rgba(0, 0, 0, 0.04);\n  border-bottom: 1px solid rgba(0, 0, 0, 0.04);\n}\n\n.sa-agent-diff-line {\n  display: flex;\n  align-items: baseline;\n  min-height: 18px;\n  line-height: 18px;\n  white-space: pre;\n}\n\n.sa-agent-diff-line-add {\n  background-color: rgba(46, 160, 67, 0.15);\n}\n\n.sa-agent-diff-line-del {\n  background-color: rgba(248, 81, 73, 0.15);\n}\n\n.sa-agent-diff-line-same {\n  background-color: transparent;\n  opacity: 0.85;\n}\n\n.sa-agent-diff-lineno {\n  width: 26px;\n  min-width: 26px;\n  text-align: right;\n  padding-right: 6px;\n  user-select: none;\n  color: var(--text-primary);\n  opacity: 0.35;\n  font-size: 10px;\n}\n\n.sa-agent-diff-prefix {\n  width: 14px;\n  min-width: 14px;\n  text-align: center;\n  user-select: none;\n  font-weight: bold;\n}\n\n.sa-agent-diff-line-add .sa-agent-diff-prefix {\n  color: #2e9e4f;\n}\n\n.sa-agent-diff-line-del .sa-agent-diff-prefix {\n  color: #cf222e;\n}\n\n.sa-agent-diff-text {\n  flex: 1;\n  padding-right: 8px;\n  tab-size: 4;\n  color: var(--text-primary);\n}\n\n.sa-agent-diff-empty {\n  padding: 8px;\n  text-align: center;\n  opacity: 0.6;\n  font-style: italic;\n  color: var(--text-primary);\n}\n\n.sa-agent-trace-dot {\n  width: 6px;\n  height: 6px;\n  flex-shrink: 0;\n  border-radius: 50%;\n  background: var(--ui-black-transparent);\n}\n\n.sa-agent-trace-ok .sa-agent-trace-dot {\n  background: #2e9e4f;\n}\n\n.sa-agent-trace-error .sa-agent-trace-dot,\n.sa-agent-trace-denied .sa-agent-trace-dot {\n  background: #d93025;\n}\n\n.sa-agent-trace-pending .sa-agent-trace-dot,\n.sa-agent-trace-awaiting .sa-agent-trace-dot {\n  background: var(--looks-secondary);\n  animation: sa-agent-pulse 1s ease-in-out infinite;\n}\n\n.sa-agent-tool-write {\n  border-left: 2px solid var(--looks-secondary);\n}\n\n.sa-agent-session-write span {\n  font-weight: bold;\n}\n\n@keyframes sa-agent-pulse {\n  0%,\n  100% {\n    opacity: 0.25;\n  }\n  50% {\n    opacity: 1;\n  }\n}\n\n.sa-agent-trace-pre {\n  max-height: 160px;\n  margin: 4px 0 0;\n  padding: 6px;\n  overflow: auto;\n  border-radius: 4px;\n  background: rgba(0, 0, 0, 0.06);\n  font-family: 'Courier New', monospace;\n  font-size: 10px;\n  line-height: 1.4;\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n}\n\n.sa-agent-status {\n  flex-shrink: 0;\n  font-size: 11px;\n  line-height: 1.4;\n  color: var(--text-primary);\n  opacity: 0.75;\n  overflow-wrap: anywhere;\n}\n\n.sa-agent-status.sa-agent-status-error {\n  color: #d93025;\n  opacity: 1;\n}\n\n.sa-agent-context-bar {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  flex-shrink: 0;\n  flex-wrap: wrap;\n  font-size: 10px;\n  color: var(--text-primary);\n}\n\n.sa-agent-compress-button {\n  min-height: 20px;\n  padding: 0 6px;\n  font-size: 10px;\n  flex-shrink: 0;\n}\n\n.sa-agent-composer {\n  flex-shrink: 0;\n  padding: 8px 10px 10px;\n  border-top: 1px solid var(--ui-black-transparent);\n  background: var(--ui-white);\n}\n\n.sa-agent-composer-card {\n  display: flex;\n  flex-direction: column;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 6px;\n  background: var(--ui-white);\n  padding: 5px 6px 4px;\n  box-sizing: border-box;\n  transition:\n    border-color 0.15s ease,\n    box-shadow 0.15s ease;\n}\n\n.sa-agent-composer-card:focus-within {\n  border-color: var(--looks-secondary);\n  box-shadow: 0 0 0 1px var(--looks-secondary);\n}\n\n.sa-agent-input {\n  width: 100%;\n  min-width: 0;\n  height: 20px;\n  min-height: 20px;\n  max-height: 160px;\n  padding: 0 4px;\n  overflow-y: hidden;\n  resize: none;\n  border: 0;\n  outline: none;\n  color: var(--text-primary);\n  background: transparent;\n  box-sizing: border-box;\n  font-family: inherit;\n  font-size: 12px;\n  line-height: 20px;\n  vertical-align: middle;\n}\n\n.sa-agent-input::placeholder {\n  color: var(--text-primary);\n  opacity: 0.45;\n  line-height: 20px;\n}\n\n.sa-agent-composer-toolbar {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding-top: 4px;\n  margin-top: 4px;\n  border-top: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-composer-toolbar-left {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  min-width: 0;\n  flex: 1;\n}\n\n.sa-agent-composer-toolbar-right {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  flex-shrink: 0;\n}\n\n.sa-agent-mode-button {\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  height: 24px;\n  padding: 0 7px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 11px;\n  font-weight: 500;\n  white-space: nowrap;\n  user-select: none;\n  transition: all 0.15s ease;\n}\n\n.sa-agent-mode-icon {\n  width: 13px;\n  height: 13px;\n  flex-shrink: 0;\n  transition: filter 0.15s ease;\n}\n\n.sa-agent-mode-button:hover {\n  background: var(--ui-primary-transparent);\n  border-color: var(--looks-secondary);\n}\n\n.sa-agent-mode-button:active {\n  transform: scale(0.96);\n}\n\n.sa-agent-mode-button.sa-agent-mode-build {\n  color: #ffffff;\n  border-color: var(--looks-secondary);\n  background: var(--looks-secondary);\n  font-weight: 600;\n}\n\n.sa-agent-mode-button.sa-agent-mode-build .sa-agent-mode-icon {\n  filter: brightness(0) invert(1) !important;\n}\n\n.sa-agent-mode-button.sa-agent-mode-build:hover {\n  filter: brightness(1.08);\n}\n\n.sa-agent-mode-button.sa-agent-mode-plan {\n  color: var(--text-primary);\n  opacity: 0.85;\n}\n\n.sa-agent-mode-button.sa-agent-mode-plan .sa-agent-mode-icon {\n  filter: grayscale(100%);\n}\n\n.sa-agent-mode-button.sa-agent-mode-plan:hover .sa-agent-mode-icon {\n  filter: none !important;\n}\n\n.sa-agent-model-select-wrapper {\n  position: relative;\n  display: inline-flex;\n  align-items: center;\n  flex: 0 1 auto;\n  min-width: 0;\n  max-width: none;\n}\n\n.sa-agent-model-select {\n  height: 24px;\n  width: auto;\n  min-width: 0;\n  max-width: none;\n  padding: 0 18px 0 7px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  outline: none;\n  color: var(--text-primary);\n  background-color: var(--ui-white);\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 11px;\n  font-weight: 500;\n  white-space: nowrap;\n  appearance: none;\n  -webkit-appearance: none;\n  transition:\n    border-color 0.15s ease,\n    background-color 0.15s ease;\n}\n\n.sa-agent-model-select:hover {\n  border-color: var(--looks-secondary);\n  background-color: var(--ui-primary-transparent);\n}\n\n.sa-agent-model-select:focus {\n  border-color: var(--looks-secondary);\n  box-shadow: 0 0 0 1px var(--looks-secondary);\n}\n\n/* 显式定义下拉展开选项的文字颜色与背景，杜绝因系统深浅色差异导致白底浅灰字或可读性差的问题 */\n.sa-agent-model-select option {\n  color: var(--text-primary) !important;\n  background-color: var(--ui-white) !important;\n  font-size: 12px;\n  font-weight: normal;\n  padding: 4px 8px;\n}\n\n.sa-agent-model-select option:checked {\n  color: var(--looks-secondary) !important;\n  background-color: var(--ui-primary-transparent) !important;\n  font-weight: 600;\n}\n\n.sa-agent-model-select-wrapper::after {\n  content: '';\n  position: absolute;\n  right: 6px;\n  pointer-events: none;\n  width: 0;\n  height: 0;\n  border-left: 3.5px solid transparent;\n  border-right: 3.5px solid transparent;\n  border-top: 4px solid var(--text-primary);\n  opacity: 0.6;\n  transition: opacity 0.15s ease;\n}\n\n.sa-agent-model-select-wrapper:hover::after {\n  opacity: 0.9;\n}\n\n.sa-agent-button {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: 4px;\n  height: 24px;\n  min-height: 24px;\n  padding: 0 10px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 12px;\n  font-weight: 600;\n  white-space: nowrap;\n  transition:\n    opacity 0.15s ease,\n    background 0.15s ease,\n    transform 0.1s ease;\n}\n\n.sa-agent-button:disabled {\n  opacity: 0.45;\n  cursor: not-allowed;\n}\n\n.sa-agent-button:active:not(:disabled) {\n  transform: scale(0.96);\n}\n\n.sa-agent-button-primary {\n  color: #ffffff;\n  background: var(--looks-secondary);\n  border-color: transparent;\n}\n\n.sa-agent-button-primary:hover:not(:disabled) {\n  filter: brightness(1.08);\n  opacity: 0.95;\n}\n\n.sa-agent-button-secondary {\n  color: var(--text-primary);\n  background: transparent;\n}\n\n.sa-agent-button-secondary:hover:not(:disabled) {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-stop-button {\n  color: #d93025;\n  border-color: rgba(217, 48, 37, 0.3);\n}\n\n.sa-agent-stop-button:hover:not(:disabled) {\n  background: rgba(217, 48, 37, 0.08);\n}\n\n.sa-agent-message-meta {\n  display: flex;\n  align-items: center;\n  gap: 5px;\n  margin-top: 4px;\n  font-size: 10px;\n  color: var(--text-primary);\n  opacity: 0.65;\n}\n\n.sa-agent-meta-badge {\n  display: inline-flex;\n  align-items: center;\n  gap: 3px;\n  padding: 1px 5px;\n  border-radius: 3px;\n  background: var(--ui-black-transparent);\n  font-size: 10px;\n  line-height: 1.3;\n}\n\n.sa-agent-meta-icon {\n  width: 11px;\n  height: 11px;\n  flex-shrink: 0;\n}\n\n.sa-agent-meta-mode-build {\n  color: var(--looks-secondary);\n  background: var(--ui-primary-transparent);\n  font-weight: 600;\n}\n\n.sa-agent-meta-mode-build .sa-agent-meta-icon {\n  filter: none !important;\n}\n\n.sa-agent-meta-mode-plan {\n  color: var(--text-primary);\n  background: var(--ui-black-transparent);\n}\n\n.sa-agent-meta-mode-plan .sa-agent-meta-icon {\n  filter: grayscale(100%);\n}\n\n.addons-side-bar .sa-agent-header {\n  padding: 6px 8px;\n}\n\n.addons-side-bar .sa-agent-heading {\n  font-size: 12px;\n}\n\n.addons-side-bar .sa-agent-messages {\n  padding: 8px;\n}\n\n.addons-side-bar .sa-agent-composer {\n  padding: 6px 6px 8px;\n}\n\n.addons-side-bar .sa-agent-message-role {\n  display: none;\n}\n\n.addons-side-bar .sa-agent-bubble {\n  max-width: 100%;\n}\n\n.addons-side-bar .sa-agent-button {\n  min-height: 24px;\n  padding: 0 7px;\n}\n\n.addons-side-bar .sa-agent-input {\n  height: 20px;\n  min-height: 20px;\n  max-height: 120px;\n  padding: 0 4px;\n  font-size: 12px;\n  line-height: 20px;\n}\n\n.sa-agent-toggle-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n}\n\n.sa-agent-toggle-label {\n  font-size: 12px;\n  color: var(--text-primary-transparent);\n}\n\n.addons-bottom-panel-button-bar .sa-agent-toggle-button {\n  box-sizing: border-box;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  gap: 6px;\n  height: 24px;\n  min-height: 24px;\n  margin: 0;\n  padding: 0 12px;\n  border: 0;\n  border-top: 2px solid transparent;\n  border-right: 1px solid var(--ui-black-transparent);\n  border-bottom: 0;\n  border-left: 2px solid transparent;\n  border-radius: 0;\n  color: var(--text-primary-transparent);\n  background: var(--ui-white);\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 12px;\n  font-weight: normal;\n  line-height: 1;\n  white-space: nowrap;\n  transition: none;\n}\n\n.addons-bottom-panel-button-bar .sa-agent-toggle-button:hover {\n  background: var(--ui-primary);\n}\n\n.addons-bottom-panel-button-bar .sa-agent-toggle-button.sa-agent-toggle-active {\n  color: var(--looks-secondary) !important;\n  background: var(--ui-white) !important;\n  border-bottom: 2px solid var(--looks-secondary) !important;\n  font-weight: bold !important;\n}\n\n.addons-bottom-panel-button-bar .sa-agent-toggle-button.sa-agent-toggle-active:hover {\n  background: var(--ui-white) !important;\n}\n\n.addons-bottom-panel-button-bar .sa-agent-toggle-button.sa-agent-toggle-active .sa-agent-toggle-label {\n  color: var(--looks-secondary) !important;\n  font-weight: bold !important;\n}\n\n.addons-bottom-panel-button-bar .sa-agent-toggle-button .sa-agent-toggle-icon {\n  width: 16px !important;\n  height: 16px !important;\n  margin: 0 !important;\n  filter: grayscale(100%) !important;\n  transition: filter 0.2s ease !important;\n}\n\n/* 仅在激活状态下图标恢复主题色，hover 状态保持灰度 */\n.addons-bottom-panel-button-bar .sa-agent-toggle-button.sa-agent-toggle-active .sa-agent-toggle-icon {\n  filter: none !important;\n}\n\n/* VSCode 布局下的侧边栏按钮样式 - 严格对齐 SPA、AddToBar 与 Terminal 规范 */\n.sa-agent-toggle-tab.vscode-tab,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab {\n  box-sizing: border-box;\n  display: flex;\n  flex-direction: column;\n  align-items: center;\n  justify-content: center;\n  width: 40px;\n  height: 40px !important;\n  min-width: 40px;\n  min-height: 40px !important;\n  flex-grow: 0;\n  flex-shrink: 0;\n  padding: 5px 0 !important;\n  margin: 0 !important;\n  border: 0 !important;\n  border-radius: 0 !important;\n  color: inherit;\n  background-color: transparent !important;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 0;\n  line-height: 0;\n  outline: none;\n  appearance: none;\n  position: relative;\n  transition: none;\n}\n\n.sa-agent-toggle-tab.vscode-tab:hover,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab:hover {\n  border-color: transparent !important;\n}\n\n/* VSCode 侧边栏按钮图标 - 默认未激活状态为 100% 灰度 */\n.sa-agent-toggle-tab.vscode-tab .sa-agent-toggle-icon,\n.sa-agent-toggle-tab.vscode-tab img,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab .sa-agent-toggle-icon,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab img {\n  width: 22px;\n  height: auto;\n  margin: 0 !important;\n  filter: grayscale(100%);\n  -webkit-filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\n/* VSCode 侧边栏按钮 hover 状态：规范只提升亮度（brightness(150%)），保持灰度，不包含饱和度 */\n.sa-agent-toggle-tab.vscode-tab:not(.sa-agent-toggle-active):not(.is-selected):hover .sa-agent-toggle-icon,\n.sa-agent-toggle-tab.vscode-tab:not(.sa-agent-toggle-active):not(.is-selected):hover img,\n[class*='tabs'][class*='vscodeList']\n  .sa-agent-toggle-tab.vscode-tab:not(.sa-agent-toggle-active):not(.is-selected):hover\n  .sa-agent-toggle-icon,\n[class*='tabs'][class*='vscodeList']\n  .sa-agent-toggle-tab.vscode-tab:not(.sa-agent-toggle-active):not(.is-selected):hover\n  img {\n  filter: brightness(150%) grayscale(100%) !important;\n  -webkit-filter: brightness(150%) grayscale(100%) !important;\n}\n\n.sa-agent-toggle-tab.vscode-tab:focus-visible,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab:focus-visible {\n  outline: 2px solid var(--looks-secondary);\n  outline-offset: -2px;\n}\n\n/* VSCode 布局下按钮激活/选中状态：背景变白，左侧呈现主题强调色指示条 */\n.sa-agent-toggle-tab.vscode-tab.sa-agent-toggle-active,\n.sa-agent-toggle-tab.vscode-tab.is-selected,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab.sa-agent-toggle-active,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab.is-selected {\n  background-color: var(--ui-white) !important;\n  box-shadow: inset 3px 0px 0px 0px var(--looks-secondary) !important;\n}\n\n/* 激活状态下图标恢复主题色（移除灰度，展现饱和度） */\n.sa-agent-toggle-tab.vscode-tab.sa-agent-toggle-active .sa-agent-toggle-icon,\n.sa-agent-toggle-tab.vscode-tab.sa-agent-toggle-active img,\n.sa-agent-toggle-tab.vscode-tab.is-selected .sa-agent-toggle-icon,\n.sa-agent-toggle-tab.vscode-tab.is-selected img,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab.sa-agent-toggle-active .sa-agent-toggle-icon,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab.sa-agent-toggle-active img,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab.is-selected .sa-agent-toggle-icon,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab.is-selected img {\n  filter: grayscale(0%) !important;\n  -webkit-filter: grayscale(0%) !important;\n}\n\n.sa-agent-settings-panel {\n  display: none;\n  flex: 1;\n  flex-direction: column;\n  min-height: 0;\n  overflow-y: auto;\n  box-sizing: border-box;\n  padding: 10px 12px 12px;\n  color: var(--text-primary);\n  background: var(--ui-white);\n}\n\n.sa-agent-settings-header {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  flex-shrink: 0;\n  padding-bottom: 8px;\n  margin-bottom: 12px;\n  border-bottom: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-settings-back {\n  box-sizing: border-box;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 24px;\n  height: 24px;\n  min-width: 24px;\n  padding: 0;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  transition: all 0.15s ease;\n}\n\n.sa-agent-settings-back:hover {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-settings-back:active {\n  transform: scale(0.95);\n}\n\n.sa-agent-settings-back-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\n.sa-agent-settings-back:hover .sa-agent-settings-back-icon {\n  filter: none !important;\n}\n\n.sa-agent-settings-title {\n  font-size: 13px;\n  font-weight: bold;\n}\n\n.addons-bottom-panel .sa-agent-settings-panel {\n  width: 100%;\n  max-width: 960px;\n  align-self: center;\n}\n\n.addons-side-bar .sa-agent-settings-panel {\n  padding: 8px;\n}\n\n.sa-agent-settings {\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n}\n\n.sa-agent-settings-field {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n}\n\n.sa-agent-settings-field-toggle {\n  flex-direction: row;\n  align-items: center;\n  justify-content: space-between;\n  gap: 12px;\n  cursor: pointer;\n}\n\n.sa-agent-settings-label {\n  font-size: 12px;\n  font-weight: bold;\n  color: var(--text-primary);\n}\n\n.sa-agent-all-conversations {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  max-height: 180px;\n  overflow-y: auto;\n  padding: 4px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  background: var(--ui-white);\n}\n\n.sa-agent-all-conversation {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  padding: 4px 6px;\n  border-radius: 4px;\n}\n\n.sa-agent-all-conversation-current {\n  background: rgba(76, 151, 255, 0.12);\n}\n\n.sa-agent-all-conversation-main {\n  display: flex;\n  flex-direction: column;\n  min-width: 0;\n  flex: 1;\n}\n\n.sa-agent-all-conversation-title {\n  font-size: 12px;\n  color: var(--text-primary);\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n}\n\n.sa-agent-all-conversation-meta {\n  font-size: 10px;\n  color: var(--text-primary);\n  opacity: 0.6;\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n}\n\n.sa-agent-all-conversation-delete {\n  flex: 0 0 auto;\n}\n\n.sa-agent-all-conversation-icon {\n  width: 12px;\n  height: 12px;\n}\n\n.sa-agent-settings-input {\n  box-sizing: border-box;\n  width: 100%;\n  min-height: 32px;\n  padding: 6px 8px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  outline: none;\n  color: var(--text-primary);\n  background: var(--ui-white);\n  font-family: inherit;\n  font-size: 12px;\n  transition: none;\n}\n\n.sa-agent-settings-input:focus {\n  border-color: var(--looks-secondary);\n}\n\n.sa-agent-settings-checkbox {\n  flex-shrink: 0;\n  width: 16px;\n  height: 16px;\n  margin: 2px 0;\n  align-self: flex-start;\n  cursor: pointer;\n}\n\n.sa-agent-settings-textarea {\n  min-height: 100px;\n  resize: vertical;\n  font-family: 'Courier New', monospace;\n}\n\n.sa-agent-settings-select {\n  height: auto;\n  min-height: 28px;\n  padding: 4px 6px;\n  cursor: pointer;\n}\n\n.sa-agent-settings-note {\n  font-size: 11px;\n  line-height: 1.4;\n  opacity: 0.7;\n}\n\n.sa-agent-settings-hint {\n  font-size: 11px;\n  line-height: 1.4;\n  opacity: 0.7;\n  overflow-wrap: anywhere;\n}\n\n.sa-agent-settings-request-json {\n  box-sizing: border-box;\n  max-height: 260px;\n  margin: 0;\n  padding: 8px;\n  overflow: auto;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  background: rgba(0, 0, 0, 0.08);\n  color: var(--text-primary);\n  font-family: 'Courier New', monospace;\n  font-size: 11px;\n  line-height: 1.5;\n  white-space: pre;\n}\n\n.sa-agent-settings-error {\n  color: #d93025;\n  font-size: 12px;\n}\n\n.sa-agent-settings-buttons {\n  display: flex;\n  justify-content: flex-end;\n  gap: 8px;\n  padding-top: 4px;\n}\n\n/* 内部滚动条统一规范：细长矩形（无圆角，现代 IDE 极简风格） */\n.sa-agent-container *::-webkit-scrollbar,\n.sa-agent-messages::-webkit-scrollbar,\n.sa-agent-settings-panel::-webkit-scrollbar,\n.sa-agent-conversation-list::-webkit-scrollbar,\n.sa-agent-session-panel::-webkit-scrollbar {\n  width: 4px !important;\n  height: 4px !important;\n}\n\n.sa-agent-container *::-webkit-scrollbar-track,\n.sa-agent-messages::-webkit-scrollbar-track,\n.sa-agent-settings-panel::-webkit-scrollbar-track,\n.sa-agent-conversation-list::-webkit-scrollbar-track,\n.sa-agent-session-panel::-webkit-scrollbar-track {\n  background: transparent !important;\n}\n\n.sa-agent-container *::-webkit-scrollbar-thumb,\n.sa-agent-messages::-webkit-scrollbar-thumb,\n.sa-agent-settings-panel::-webkit-scrollbar-thumb,\n.sa-agent-conversation-list::-webkit-scrollbar-thumb,\n.sa-agent-session-panel::-webkit-scrollbar-thumb {\n  border-radius: 0 !important;\n  background: rgba(128, 128, 128, 0.35) !important;\n  transition: background 0.15s ease;\n}\n\n.sa-agent-container *::-webkit-scrollbar-thumb:hover,\n.sa-agent-messages::-webkit-scrollbar-thumb:hover,\n.sa-agent-settings-panel::-webkit-scrollbar-thumb:hover,\n.sa-agent-conversation-list::-webkit-scrollbar-thumb:hover,\n.sa-agent-session-panel::-webkit-scrollbar-thumb:hover {\n  background: rgba(128, 128, 128, 0.6) !important;\n}\n\n.sa-agent-container *::-webkit-scrollbar-corner {\n  background: transparent !important;\n}\n\n.sa-agent-container,\n.sa-agent-container * {\n  scrollbar-width: thin;\n  scrollbar-color: rgba(128, 128, 128, 0.35) transparent;\n}\n\n.sa-agent-md-table-wrap {\n  max-width: 100%;\n  margin: 8px 0;\n  overflow-x: auto;\n  -webkit-overflow-scrolling: touch;\n}\n\n.sa-agent-md-table {\n  width: max-content;\n  min-width: 100%;\n  border-collapse: collapse;\n  font-size: 12px;\n  line-height: 1.5;\n}\n\n.sa-agent-md-table th,\n.sa-agent-md-table td {\n  padding: 4px 8px;\n  border: 1px solid var(--ui-black-transparent);\n  text-align: left;\n  vertical-align: top;\n}\n\n.sa-agent-md-table th {\n  font-weight: bold;\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-md-table tr:nth-child(even) td {\n  background: rgba(0, 0, 0, 0.04);\n}\n\n.sa-agent-md-table pre,\n.sa-agent-md-table code {\n  white-space: pre-wrap;\n}\n\n.sa-agent-md-task {\n  width: 14px;\n  height: 14px;\n  margin: 0 6px 0 0;\n  vertical-align: middle;\n  cursor: default;\n  accent-color: var(--looks-secondary);\n}\n\n.sa-agent-md-image {\n  display: inline-block;\n  padding: 1px 6px;\n  border: 1px dashed var(--ui-black-transparent);\n  border-radius: 3px;\n  font-size: 12px;\n  opacity: 0.85;\n}\n\n/* Scrathon converter & debug window (standalone, draggable) */\n.sa-agent-scrathon-window {\n  position: fixed;\n  top: 90px;\n  left: 90px;\n  display: none;\n  flex-direction: column;\n  width: 560px;\n  height: 480px;\n  min-width: 360px;\n  min-height: 280px;\n  box-sizing: border-box;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 8px;\n  background: var(--ui-white);\n  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);\n  color: var(--text-primary);\n  z-index: 1000;\n  overflow: hidden;\n  resize: both;\n}\n\n.sa-agent-scrathon-header {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-shrink: 0;\n  padding: 8px 12px;\n  border-bottom: 1px solid var(--ui-black-transparent);\n  background: var(--ui-primary-transparent);\n  cursor: move;\n  user-select: none;\n}\n\n.sa-agent-scrathon-title {\n  font-size: 13px;\n  font-weight: bold;\n}\n\n.sa-agent-scrathon-close {\n  border: none;\n  background: none;\n  color: inherit;\n  font-size: 20px;\n  line-height: 1;\n  padding: 0 4px;\n  cursor: pointer;\n}\n\n.sa-agent-scrathon-body {\n  display: flex;\n  flex: 1;\n  flex-direction: column;\n  gap: 8px;\n  min-height: 0;\n  padding: 10px;\n}\n\n.sa-agent-scrathon-toolbar {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  flex-shrink: 0;\n  flex-wrap: wrap;\n}\n\n.sa-agent-scrathon-target-group {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  min-width: 180px;\n}\n\n.sa-agent-scrathon-label {\n  font-size: 12px;\n  font-weight: bold;\n  white-space: nowrap;\n}\n\n.sa-agent-scrathon-select {\n  flex: 1;\n  min-height: 28px;\n  padding: 4px 6px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  background: var(--ui-white);\n  color: var(--text-primary);\n  font-size: 12px;\n}\n\n.sa-agent-scrathon-buttons {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  flex-shrink: 0;\n  flex-wrap: wrap;\n}\n\n.sa-agent-scrathon-editor-header {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  padding: 2px 2px;\n  font-size: 11px;\n}\n\n.sa-agent-scrathon-panel-actions {\n  display: flex;\n  align-items: center;\n  gap: 4px;\n}\n\n.sa-agent-scrathon-panel-btn {\n  border: 1px solid var(--ui-black-transparent);\n  background: var(--ui-white);\n  border-radius: 4px;\n  font-size: 11px;\n  padding: 2px 6px;\n  cursor: pointer;\n  color: var(--text-primary);\n  line-height: 1.2;\n}\n\n.sa-agent-scrathon-panel-btn:hover {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-scrathon-code {\n  flex: 1;\n  min-height: 0;\n  box-sizing: border-box;\n  width: 100%;\n  padding: 8px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  outline: none;\n  resize: none;\n  background: var(--ui-white);\n  color: var(--text-primary);\n  font-family: 'Courier New', monospace;\n  font-size: 12px;\n  line-height: 1.5;\n  white-space: pre;\n  overflow: auto;\n  tab-size: 4;\n}\n\n.sa-agent-scrathon-code:focus {\n  border-color: var(--looks-secondary);\n}\n\n.sa-agent-scrathon-status {\n  flex-shrink: 0;\n  max-height: 90px;\n  margin: 0;\n  padding: 4px 6px;\n  border-radius: 4px;\n  background: rgba(0, 0, 0, 0.03);\n  overflow: auto;\n  font-family: 'Courier New', monospace;\n  font-size: 11px;\n  line-height: 1.4;\n  white-space: pre-wrap;\n  color: var(--text-primary);\n}\n\n.sa-agent-scrathon-status-error {\n  color: #d93025;\n  background: rgba(217, 48, 37, 0.08);\n}\n\n.sa-agent-scrathon-status-success {\n  color: #0d8050;\n  background: rgba(13, 128, 80, 0.08);\n}\n\n.sa-agent-scrathon-window ::-webkit-scrollbar {\n  width: 8px;\n  height: 8px;\n}\n\n.sa-agent-scrathon-window ::-webkit-scrollbar-thumb {\n  border-radius: 0;\n  background: rgba(128, 128, 128, 0.35);\n}\n\n.sa-agent-scrathon-window ::-webkit-scrollbar-thumb:hover {\n  background: rgba(128, 128, 128, 0.6);\n}\n\n/* --- Context dial ------------------------------------------------------- */\n.sa-agent-context-dial {\n  position: relative;\n  display: inline-flex;\n  align-items: center;\n}\n\n.sa-agent-dial-trigger {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 24px;\n  height: 24px;\n  min-width: 24px;\n  padding: 0;\n  border: 1px solid transparent;\n  border-radius: 50%;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  transition: background 0.15s ease, border-color 0.15s ease;\n}\n\n.sa-agent-dial-trigger:hover,\n.sa-agent-dial-open .sa-agent-dial-trigger {\n  border-color: var(--ui-black-transparent);\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-dial-ring {\n  width: 18px;\n  height: 18px;\n  flex-shrink: 0;\n  transform: rotate(-90deg);\n}\n\n.sa-agent-dial-track {\n  stroke: rgba(128, 128, 128, 0.25);\n}\n\n.sa-agent-dial-value {\n  transition: stroke-dashoffset 0.35s ease, stroke 0.2s ease;\n}\n\n.sa-agent-dial-is-ok .sa-agent-dial-value {\n  stroke: #12b886;\n}\n\n.sa-agent-dial-is-warn .sa-agent-dial-value {\n  stroke: #f59f00;\n}\n\n.sa-agent-dial-is-danger .sa-agent-dial-value {\n  stroke: #f03e3e;\n}\n\n/* Popover ---------------------------------------------------------------- */\n.sa-agent-dial-popover {\n  position: fixed;\n  z-index: 60;\n  box-sizing: border-box;\n  width: 264px;\n  max-width: calc(100vw - 16px);\n  max-height: min(420px, calc(100vh - 24px));\n  overflow-y: auto;\n  padding: 12px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 10px;\n  background: var(--ui-white);\n  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);\n  color: var(--text-primary);\n}\n\n.sa-agent-dial-popover[hidden] {\n  display: none;\n}\n\n.sa-agent-dial-popover-header {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  margin-bottom: 8px;\n}\n\n.sa-agent-dial-popover-title {\n  font-size: 12px;\n  font-weight: bold;\n}\n\n.sa-agent-dial-close {\n  width: 20px;\n  height: 20px;\n  padding: 0;\n  border: none;\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  font-size: 16px;\n  line-height: 1;\n  cursor: pointer;\n  opacity: 0.6;\n}\n\n.sa-agent-dial-close:hover {\n  background: var(--ui-primary-transparent);\n  opacity: 1;\n}\n\n.sa-agent-dial-summary {\n  display: flex;\n  align-items: baseline;\n  gap: 6px;\n}\n\n.sa-agent-dial-summary-percent {\n  font-size: 20px;\n  font-weight: bold;\n  font-variant-numeric: tabular-nums;\n}\n\n.sa-agent-dial-summary-used {\n  font-size: 11px;\n  opacity: 0.7;\n  font-variant-numeric: tabular-nums;\n}\n\n.sa-agent-dial-source {\n  margin-top: 2px;\n  font-size: 10px;\n  opacity: 0.55;\n}\n\n.sa-agent-dial-bar {\n  display: flex;\n  gap: 2px;\n  height: 6px;\n  margin: 10px 0 8px;\n  border-radius: 3px;\n  overflow: hidden;\n  background: rgba(128, 128, 128, 0.2);\n}\n\n.sa-agent-dial-bar-segment {\n  flex-basis: 0;\n  height: 100%;\n  transition: flex-grow 0.35s ease;\n}\n\n.sa-agent-dial-bar-system {\n  background: #845ef7;\n}\n\n.sa-agent-dial-bar-tools {\n  background: #12b886;\n}\n\n.sa-agent-dial-bar-messages {\n  background: #f59f00;\n}\n\n.sa-agent-dial-legend {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n}\n\n.sa-agent-dial-legend-row {\n  display: grid;\n  grid-template-columns: 8px 1fr auto;\n  align-items: center;\n  gap: 6px;\n  font-size: 11px;\n}\n\n.sa-agent-dial-legend-dot {\n  width: 8px;\n  height: 8px;\n  border-radius: 50%;\n}\n\n.sa-agent-dial-legend-name {\n  opacity: 0.8;\n}\n\n.sa-agent-dial-legend-value {\n  opacity: 0.7;\n  font-variant-numeric: tabular-nums;\n}\n\n/* Effort slider ---------------------------------------------------------- */\n.sa-agent-dial-effort-block {\n  margin-top: 10px;\n  padding-top: 10px;\n  border-top: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-dial-effort-title {\n  margin-bottom: 8px;\n  font-size: 12px;\n  font-weight: bold;\n  text-align: center;\n}\n\n.sa-agent-dial-slider-track {\n  position: relative;\n  width: 100%;\n  height: 20px;\n  border-radius: 999px;\n  overflow: hidden;\n  background: rgba(128, 128, 128, 0.22);\n}\n\n/* The fill swallows the knob and runs 4px past its right edge:\n   4px inset + 12px thumb + 4px overhang, then the travel range. */\n.sa-agent-dial-slider-fill {\n  position: absolute;\n  top: 0;\n  bottom: 0;\n  left: 0;\n  width: calc(20px + (100% - 20px) * var(--sa-agent-slider-value, 0));\n  border-radius: 999px;\n  background: var(--sa-agent-slider-color, #12b886);\n  pointer-events: none;\n}\n\n.sa-agent-dial-slider {\n  -webkit-appearance: none;\n  appearance: none;\n  position: absolute;\n  top: 0;\n  /* Horizontal inset so the thumb never touches the rounded ends. Inset via\n     the box model because range inputs handle padding inconsistently. */\n  left: 4px;\n  box-sizing: border-box;\n  width: calc(100% - 8px);\n  height: 20px;\n  margin: 0;\n  padding: 0;\n  border: none;\n  border-radius: 999px;\n  background: transparent;\n  cursor: pointer;\n}\n\n.sa-agent-dial-slider:focus {\n  outline: none;\n}\n\n.sa-agent-dial-slider::-webkit-slider-runnable-track {\n  height: 20px;\n  border-radius: 999px;\n  background: transparent;\n}\n\n.sa-agent-dial-slider::-webkit-slider-thumb {\n  -webkit-appearance: none;\n  appearance: none;\n  width: 12px;\n  height: 12px;\n  margin-top: 4px;\n  border: none;\n  border-radius: 50%;\n  background: #ffffff;\n  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);\n  cursor: grab;\n  transition: box-shadow 0.2s ease;\n}\n\n.sa-agent-dial-slider::-moz-range-track {\n  height: 20px;\n  border-radius: 999px;\n  background: transparent;\n}\n\n.sa-agent-dial-slider::-moz-range-thumb {\n  width: 12px;\n  height: 12px;\n  border: none;\n  border-radius: 50%;\n  background: #ffffff;\n  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);\n  cursor: grab;\n}\n\n/* Maximum effort glows so the strongest setting is unmistakable. */\n.sa-agent-dial-slider[data-effort='max']::-webkit-slider-thumb {\n  box-shadow:\n    0 0 0 3px rgba(132, 94, 247, 0.28),\n    0 1px 2px rgba(0, 0, 0, 0.4);\n}\n\n.sa-agent-dial-slider[data-effort='max']::-moz-range-thumb {\n  box-shadow:\n    0 0 0 3px rgba(132, 94, 247, 0.28),\n    0 1px 2px rgba(0, 0, 0, 0.4);\n}\n\n.sa-agent-dial-slider:active::-webkit-slider-thumb {\n  cursor: grabbing;\n}\n\n.sa-agent-dial-ticks {\n  display: flex;\n  justify-content: space-between;\n  margin-top: 6px;\n  font-size: 10px;\n}\n\n.sa-agent-dial-tick {\n  opacity: 0.55;\n  transition: color 0.2s ease, opacity 0.2s ease;\n}\n\n.sa-agent-dial-tick-active {\n  color: var(--sa-agent-slider-color, #12b886);\n  font-weight: bold;\n  opacity: 1;\n}\n\n/* --- Settings sections -------------------------------------------------- */\n.sa-agent-settings-section {\n  display: flex;\n  flex-direction: column;\n  gap: 10px;\n  padding-top: 14px;\n  border-top: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-settings-section:first-child {\n  padding-top: 0;\n  border-top: none;\n}\n\n.sa-agent-settings-section-title {\n  font-size: 12px;\n  font-weight: bold;\n  letter-spacing: 0.02em;\n  opacity: 0.9;\n}\n\n.sa-agent-settings-grid {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);\n  gap: 10px;\n}\n\n.addons-side-bar .sa-agent-settings-grid {\n  grid-template-columns: minmax(0, 1fr);\n}\n\n.sa-agent-settings-details {\n  box-sizing: border-box;\n  padding: 8px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 6px;\n}\n\n.sa-agent-settings-details-summary {\n  font-size: 12px;\n  font-weight: bold;\n  cursor: pointer;\n  user-select: none;\n}\n\n.sa-agent-settings-details .sa-agent-settings-hint {\n  margin-top: 6px;\n}\n\n.sa-agent-settings-details .sa-agent-settings-request-json {\n  max-height: 220px;\n  margin-top: 8px;\n}\n"],"sourceRoot":""}]);
+
+/* --- Current target chip ------------------------------------------------ */
+.sa-agent-target-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 110px;
+  min-width: 0;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  color: var(--text-primary);
+  background: var(--ui-primary-transparent);
+  font-size: 10px;
+  line-height: 1;
+}
+
+.sa-agent-target-chip-dot {
+  width: 5px;
+  height: 5px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--looks-secondary, #4c97ff);
+}
+
+.sa-agent-target-chip-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0.85;
+}
+
+/* Pending change summary for non-code writes (costumes, sprites). */
+.sa-agent-tool-change {
+  padding: 6px 8px;
+  margin-bottom: 6px;
+  border-left: 3px solid var(--looks-secondary, #4c97ff);
+  border-radius: 4px;
+  background: rgba(128, 128, 128, 0.1);
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+/* Compress action inside the context dial popover. */
+.sa-agent-dial-compress {
+  width: 100%;
+  margin-top: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--ui-black-transparent);
+  border-radius: 6px;
+  color: var(--text-primary);
+  background: transparent;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.sa-agent-dial-compress:hover:not(:disabled) {
+  background: var(--ui-primary-transparent);
+}
+
+.sa-agent-dial-compress:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* Checkbox + label row used by the settings panel. */
+.sa-agent-settings-checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: 12px;
+  cursor: pointer;
+}
+`, "",{"version":3,"sources":["webpack://./src/addons/addons/astras-copilot/agent.css"],"names":[],"mappings":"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","sourcesContent":[".sa-agent-container {\n  display: flex;\n  flex-direction: column;\n  width: 100%;\n  height: 100%;\n  min-height: 0;\n  overflow: hidden;\n  color: var(--text-primary);\n  background: var(--ui-white);\n  box-sizing: border-box;\n}\n\n.addons-side-bar .sa-agent-container {\n  margin: 0;\n}\n\n.addons-bottom-panel .sa-agent-container {\n  width: calc(100% + 20px);\n  height: calc(100% + 20px);\n  margin: -10px;\n}\n\n.sa-agent-header {\n  position: relative;\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  flex-shrink: 0;\n  padding: 6px 8px 6px 12px;\n  border-bottom: 1px solid var(--ui-black-transparent);\n  background: var(--ui-white);\n}\n\n.sa-agent-heading {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  min-width: 0;\n  font-size: 13px;\n  font-weight: bold;\n}\n\n.sa-agent-heading-text {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.sa-agent-header-actions {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  flex-shrink: 0;\n}\n\n.sa-agent-session-menu {\n  position: static;\n}\n\n.sa-agent-session-summary {\n  list-style: none;\n  cursor: pointer;\n}\n\n.sa-agent-session-summary .sa-agent-icon {\n  width: 16px;\n  height: 16px;\n}\n\n.sa-agent-session-summary::-webkit-details-marker {\n  display: none;\n}\n\n.sa-agent-session-panel {\n  position: absolute;\n  z-index: 20;\n  top: calc(100% + 6px);\n  right: 8px;\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n  box-sizing: border-box;\n  width: 240px;\n  max-width: calc(100% - 16px);\n  max-height: min(320px, 55vh);\n  overflow: auto;\n  padding: 12px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 8px;\n  background: var(--ui-white);\n  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.15);\n}\n\n.sa-agent-session-permission {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 12px;\n  font-size: 12px;\n  cursor: pointer;\n}\n\n.sa-agent-conversation-toggle {\n  flex-shrink: 0;\n}\n\n.sa-agent-container.sa-agent-wide .sa-agent-conversation-toggle {\n  display: none;\n}\n\n.sa-agent-icon,\n.sa-agent-conversation-toggle-icon,\n.sa-agent-new-chat-button-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\n.sa-agent-icon-button:hover .sa-agent-icon,\n.sa-agent-icon-button:hover .sa-agent-conversation-toggle-icon,\n.sa-agent-icon-button:hover .sa-agent-new-chat-button-icon {\n  filter: none !important;\n}\n\n.sa-agent-content {\n  position: relative;\n  display: flex;\n  flex: 1;\n  min-height: 0;\n  overflow: hidden;\n}\n\n.sa-agent-main {\n  display: flex;\n  flex: 1;\n  flex-direction: column;\n  min-width: 0;\n  min-height: 0;\n}\n\n.sa-agent-conversation-pane {\n  display: none;\n  flex-direction: column;\n  flex-shrink: 0;\n  width: 200px;\n  min-height: 0;\n  border-right: 1px solid var(--ui-black-transparent);\n  background: var(--ui-white);\n}\n\n.sa-agent-container.sa-agent-wide .sa-agent-conversation-pane {\n  display: flex;\n}\n\n.sa-agent-container.sa-agent-narrow.sa-agent-conversation-open .sa-agent-conversation-pane {\n  display: flex;\n  position: absolute;\n  inset: 0;\n  z-index: 10;\n  width: 100%;\n  border-right: 0;\n}\n\n.sa-agent-conversation-pane-header {\n  display: flex;\n  align-items: center;\n  flex-shrink: 0;\n  padding: 8px 10px;\n  border-bottom: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-conversation-pane-title {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  font-size: 11px;\n  font-weight: bold;\n  opacity: 0.65;\n}\n\n.sa-agent-conversation-list {\n  position: relative;\n  flex: 1;\n  min-height: 0;\n  overflow-y: auto;\n  overflow-x: hidden;\n  padding: 6px;\n  display: flex;\n  flex-direction: column;\n  gap: 2px;\n}\n\n.sa-agent-conversation-item {\n  display: flex;\n  align-items: center;\n  gap: 2px;\n  min-width: 0;\n  border-radius: 4px;\n}\n\n.sa-agent-conversation-item:hover {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-conversation-item-active {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-conversation-item-confirming {\n  flex-wrap: wrap;\n}\n\n.sa-agent-delete-confirm {\n  flex: 0 0 100%;\n  box-sizing: border-box;\n  padding: 8px;\n  border-top: 1px solid var(--ui-black-transparent);\n  font-size: 11px;\n  line-height: 1.5;\n  overflow-wrap: anywhere;\n}\n\n.sa-agent-delete-actions {\n  display: flex;\n  justify-content: flex-end;\n  gap: 6px;\n  margin-top: 8px;\n}\n\n.sa-agent-delete-accept {\n  color: #d93025;\n}\n\n.sa-agent-conversation-item-title {\n  flex: 1;\n  min-width: 0;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  padding: 6px 4px 6px 8px;\n  border: 0;\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 12px;\n  text-align: left;\n}\n\n.sa-agent-conversation-item-active .sa-agent-conversation-item-title {\n  font-weight: bold;\n}\n\n.sa-agent-conversation-item-actions {\n  display: flex;\n  align-items: center;\n  flex-shrink: 0;\n  opacity: 0.65;\n}\n\n.sa-agent-conversation-item:hover .sa-agent-conversation-item-actions,\n.sa-agent-conversation-item:focus-within .sa-agent-conversation-item-actions {\n  opacity: 1;\n}\n\n.sa-agent-conversation-action {\n  box-sizing: border-box;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 22px;\n  height: 22px;\n  padding: 0;\n  border: 0;\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 12px;\n  line-height: 1;\n}\n\n.sa-agent-conversation-action:hover {\n  background: var(--ui-black-transparent);\n}\n\n.sa-agent-conversation-action-icon {\n  width: 14px;\n  height: 14px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\n.sa-agent-conversation-action:hover .sa-agent-conversation-action-icon {\n  filter: none !important;\n}\n\n.sa-agent-conversation-rename {\n  box-sizing: border-box;\n  flex: 1;\n  min-width: 0;\n  height: 24px;\n  margin: 2px 0;\n  padding: 0 6px;\n  border: 1px solid var(--looks-secondary);\n  border-radius: 4px;\n  outline: none;\n  color: var(--text-primary);\n  background: var(--ui-white);\n  font-family: inherit;\n  font-size: 12px;\n}\n\n.sa-agent-icon-button {\n  box-sizing: border-box;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 24px;\n  height: 24px;\n  padding: 0;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 14px;\n  line-height: 1;\n  transition: none;\n}\n\n.sa-agent-icon-button:hover:not(:disabled) {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-icon-button:disabled {\n  opacity: 0.35;\n  cursor: not-allowed;\n}\n\n.sa-agent-settings-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\nbutton:hover .sa-agent-settings-icon {\n  filter: none !important;\n}\n\n.sa-agent-scrathon-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\nbutton:hover .sa-agent-scrathon-icon {\n  filter: none !important;\n}\n\n.sa-agent-position-switch {\n  position: relative;\n  display: flex;\n  align-items: center;\n}\n\n.sa-agent-rotate-button {\n  box-sizing: border-box;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 24px;\n  height: 24px;\n  min-width: 24px;\n  padding: 0;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 12px;\n  line-height: 1;\n  transition: none;\n}\n\n.sa-agent-rotate-button:hover {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-rotate-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\n.sa-agent-rotate-button:hover .sa-agent-rotate-icon {\n  filter: none !important;\n}\n\n.sa-agent-position-popup {\n  position: absolute;\n  top: 100%;\n  right: 0;\n  z-index: 20;\n  display: none;\n  flex-direction: column;\n  gap: 2px;\n  min-width: 132px;\n  margin-top: 4px;\n  padding: 4px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 6px;\n  background: var(--ui-white);\n  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);\n}\n\n.sa-agent-popup-button {\n  box-sizing: border-box;\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  width: 100%;\n  padding: 6px 10px;\n  border: 0;\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 12px;\n  text-align: left;\n  transition: none;\n}\n\n.sa-agent-popup-button:hover:not(:disabled) {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-popup-button:disabled {\n  opacity: 0.35;\n  cursor: not-allowed;\n}\n\n.sa-agent-popup-button.sa-agent-position-active {\n  color: var(--looks-secondary);\n  background: var(--ui-primary-transparent);\n  font-weight: bold;\n}\n\n.sa-agent-popup-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\n.sa-agent-popup-button:hover .sa-agent-popup-icon,\n.sa-agent-popup-button.sa-agent-position-active .sa-agent-popup-icon {\n  filter: none !important;\n}\n\n.sa-agent-messages {\n  flex: 1;\n  min-height: 0;\n  overflow-y: auto;\n  overflow-x: hidden;\n  padding: 12px;\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n}\n\n.addons-bottom-panel .sa-agent-messages,\n.addons-bottom-panel .sa-agent-composer {\n  box-sizing: border-box;\n  width: 100%;\n  max-width: 960px;\n  align-self: center;\n}\n\n.sa-agent-welcome {\n  margin: auto;\n  padding: 16px;\n  max-width: 420px;\n  text-align: center;\n  color: var(--text-primary);\n}\n\n.sa-agent-welcome-title {\n  margin-bottom: 8px;\n  font-size: 16px;\n  font-weight: bold;\n}\n\n.sa-agent-welcome-text {\n  font-size: 12px;\n  line-height: 1.5;\n  opacity: 0.8;\n}\n\n.sa-agent-message {\n  display: flex;\n  flex-direction: column;\n  max-width: 100%;\n  min-width: 0;\n  flex-shrink: 0;\n  gap: 6px;\n}\n\n.sa-agent-message-user {\n  align-items: flex-end;\n}\n\n.sa-agent-message-assistant {\n  align-items: flex-start;\n}\n\n.sa-agent-message-role {\n  margin: 0 4px 4px;\n  font-size: 10px;\n  font-weight: bold;\n  opacity: 0.65;\n}\n\n.sa-agent-bubble {\n  box-sizing: border-box;\n  min-width: 0;\n  max-width: 92%;\n  padding: 8px 10px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 8px;\n  font-size: 12px;\n  line-height: 1.5;\n  overflow-wrap: anywhere;\n}\n\n.sa-agent-message-user .sa-agent-bubble {\n  color: #ffffff;\n  background: var(--looks-secondary);\n  border-color: transparent;\n  border-bottom-right-radius: 2px;\n}\n\n.sa-agent-user-actions {\n  display: flex;\n  align-items: center;\n  gap: 3px;\n  margin-top: 3px;\n  opacity: 0.5;\n  transition: opacity 0.15s ease;\n}\n\n.sa-agent-message-user:hover .sa-agent-user-actions,\n.sa-agent-user-actions:focus-within {\n  opacity: 1;\n}\n\n.sa-agent-user-action-btn {\n  box-sizing: border-box;\n  display: inline-flex;\n  align-items: center;\n  gap: 3px;\n  height: 20px;\n  padding: 0 5px;\n  border: 1px solid transparent;\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 11px;\n  line-height: 1;\n  white-space: nowrap;\n  user-select: none;\n  transition: all 0.15s ease;\n}\n\n.sa-agent-user-action-btn:hover:not(:disabled) {\n  background: var(--ui-primary-transparent);\n  border-color: var(--ui-black-transparent);\n}\n\n.sa-agent-user-action-btn:active:not(:disabled) {\n  transform: scale(0.96);\n}\n\n.sa-agent-user-action-btn:disabled {\n  opacity: 0.4;\n  cursor: not-allowed;\n}\n\n.sa-agent-user-action-icon {\n  width: 12px;\n  height: 12px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.15s ease;\n}\n\n.sa-agent-user-action-btn:hover:not(:disabled) .sa-agent-user-action-icon {\n  filter: none !important;\n}\n\n.sa-agent-message-assistant .sa-agent-bubble {\n  color: var(--text-primary);\n  background: var(--ui-primary-transparent);\n  border-bottom-left-radius: 2px;\n}\n\n.sa-agent-text {\n  white-space: pre-wrap;\n}\n\n.sa-agent-streaming-bubble {\n  white-space: normal;\n}\n\n.sa-agent-streaming-bubble::after {\n  content: none;\n}\n\n.sa-agent-streaming-bubble .sa-agent-md > :last-child::after {\n  content: '▍';\n  margin-left: 1px;\n  opacity: 0.6;\n  animation: sa-agent-blink 1s steps(2, start) infinite;\n}\n\n@keyframes sa-agent-blink {\n  to {\n    visibility: hidden;\n  }\n}\n\n.sa-agent-md {\n  font-size: 12px;\n  line-height: 1.5;\n  white-space: normal;\n}\n\n.sa-agent-md > :first-child {\n  margin-top: 0;\n}\n\n.sa-agent-md > :last-child {\n  margin-bottom: 0;\n}\n\n.sa-agent-md p {\n  margin: 0 0 8px;\n  font-size: 12px;\n  line-height: 1.5;\n}\n\n.sa-agent-md h1,\n.sa-agent-md h2,\n.sa-agent-md h3,\n.sa-agent-md h4,\n.sa-agent-md h5,\n.sa-agent-md h6 {\n  margin: 12px 0 6px;\n  font-weight: bold;\n  line-height: 1.25;\n}\n\n.sa-agent-md h1 {\n  font-size: 16px;\n}\n\n.sa-agent-md h2 {\n  font-size: 15px;\n}\n\n.sa-agent-md h3 {\n  font-size: 14px;\n}\n\n.sa-agent-md h4 {\n  font-size: 13px;\n}\n\n.sa-agent-md h5,\n.sa-agent-md h6 {\n  font-size: 12px;\n}\n\n.sa-agent-md ul,\n.sa-agent-md ol {\n  margin: 4px 0 8px;\n  padding-left: 20px;\n  font-size: 12px;\n  line-height: 1.5;\n}\n\n.sa-agent-md li {\n  margin: 3px 0;\n  font-size: 12px;\n  line-height: 1.5;\n}\n\n.sa-agent-md blockquote {\n  margin: 6px 0;\n  padding: 2px 8px;\n  border-left: 3px solid var(--ui-black-transparent);\n  font-size: 12px;\n  line-height: 1.5;\n  opacity: 0.85;\n}\n\n.sa-agent-md a {\n  color: var(--looks-secondary);\n  text-decoration: underline;\n}\n\n.sa-agent-md code {\n  padding: 1px 4px;\n  border-radius: 3px;\n  background: rgba(0, 0, 0, 0.08);\n  font-family: 'Courier New', monospace;\n  font-size: 11px;\n  line-height: 1.4;\n}\n\n.sa-agent-md pre code {\n  padding: 0;\n  background: transparent;\n  font-size: inherit;\n}\n\n.sa-agent-message-user .sa-agent-md code {\n  background: rgba(0, 0, 0, 0.18);\n}\n\n.sa-agent-message-user .sa-agent-md a {\n  color: #ffffff;\n}\n\n.sa-agent-md-rule {\n  margin: 8px 0;\n  border: 0;\n  border-top: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-code {\n  max-width: 100%;\n  margin: 6px 0;\n  padding: 8px;\n  overflow-x: auto;\n  border-radius: 4px;\n  background: rgba(0, 0, 0, 0.08);\n  font-family: 'Courier New', monospace;\n  font-size: 11px;\n  line-height: 1.5;\n  white-space: pre;\n}\n\n.sa-agent-message-user .sa-agent-code {\n  background: rgba(0, 0, 0, 0.16);\n}\n\n.sa-agent-trace {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  width: 92%;\n  max-width: 640px;\n  min-width: 0;\n  margin: 2px 0 8px;\n  font-size: 11px;\n  line-height: 1.4;\n}\n\n.sa-agent-tool-stack {\n  min-width: 0;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 7px;\n  background: var(--ui-white);\n}\n\n.sa-agent-tool-stack-multiple:not([open]) {\n  margin-bottom: 6px;\n  box-shadow:\n    0 3px 0 -1px var(--ui-white),\n    0 3px 0 var(--ui-black-transparent),\n    0 6px 0 -1px var(--ui-white),\n    0 6px 0 var(--ui-black-transparent);\n}\n\n.sa-agent-tool-stack-summary {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  padding: 7px 9px;\n  cursor: pointer;\n  list-style: none;\n}\n\n.sa-agent-tool-stack-summary::-webkit-details-marker {\n  display: none;\n}\n\n.sa-agent-tool-stack-summary::before {\n  content: '▸';\n  flex-shrink: 0;\n}\n\n.sa-agent-tool-stack[open] > .sa-agent-tool-stack-summary::before {\n  content: '▾';\n}\n\n.sa-agent-tool-stack-summary > span:first-of-type {\n  flex-shrink: 0;\n}\n\n.sa-agent-tool-stack-state {\n  min-width: 0;\n  margin-left: auto;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  opacity: 0.65;\n}\n\n.sa-agent-tool-stack-body {\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n  padding: 0 6px 6px;\n}\n\n.sa-agent-reasoning {\n  box-sizing: border-box;\n  width: 92%;\n  min-width: 0;\n  border-left: 2px solid var(--ui-black-transparent);\n  padding-left: 10px;\n  font-size: 11px;\n  line-height: 1.5;\n}\n\n.sa-agent-reasoning > summary {\n  padding: 4px 0;\n  cursor: pointer;\n  opacity: 0.75;\n}\n\n.sa-agent-reasoning-body {\n  max-height: 280px;\n  overflow: auto;\n  padding: 6px 0;\n  overflow-wrap: anywhere;\n  opacity: 0.85;\n}\n\n.sa-agent-tool-row {\n  overflow: hidden;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 6px;\n  background: rgba(0, 0, 0, 0.03);\n}\n\n.sa-agent-tool {\n  display: block;\n}\n\n.sa-agent-tool-summary {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  padding: 5px 8px;\n  cursor: pointer;\n  list-style: none;\n}\n\n.sa-agent-tool-summary::-webkit-details-marker {\n  display: none;\n}\n\n.sa-agent-tool-summary::marker {\n  content: '';\n}\n\n.sa-agent-tool-name {\n  min-width: 0;\n  overflow: hidden;\n  font-weight: bold;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.sa-agent-tool-status {\n  flex-shrink: 0;\n  opacity: 0.7;\n}\n\n.sa-agent-tool-expand,\n.sa-agent-tool-collapse {\n  flex-shrink: 0;\n  margin-left: auto;\n  opacity: 0.55;\n}\n\n.sa-agent-tool-collapse {\n  display: none;\n}\n\n.sa-agent-tool[open] .sa-agent-tool-expand {\n  display: none;\n}\n\n.sa-agent-tool[open] .sa-agent-tool-collapse {\n  display: inline;\n}\n\n.sa-agent-tool-body {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  padding: 6px 8px 8px;\n  border-top: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-tool-line {\n  overflow-wrap: anywhere;\n}\n\n.sa-agent-tool-line-label {\n  margin-right: 4px;\n  font-weight: bold;\n  opacity: 0.6;\n}\n\n.sa-agent-tool-approval {\n  display: flex;\n  flex-direction: column;\n  align-items: stretch;\n  gap: 6px;\n  padding: 6px 8px;\n  border-top: 1px solid var(--ui-black-transparent);\n  background: rgba(0, 0, 0, 0.04);\n}\n\n.sa-agent-tool-approval-controls {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 6px;\n}\n\n.sa-agent-tool-approval-hint {\n  flex: 1 1 140px;\n  min-width: 0;\n  opacity: 0.75;\n}\n\n.sa-agent-tool-approval-button {\n  flex-shrink: 0;\n  padding: 3px 8px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  background: var(--ui-white);\n  color: var(--text-primary);\n  font-size: 11px;\n  cursor: pointer;\n}\n\n.sa-agent-tool-approval-button:hover {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-tool-allow {\n  border-color: var(--looks-secondary);\n  background: var(--looks-secondary);\n  color: #ffffff;\n}\n\n.sa-agent-tool-allow:hover {\n  background: var(--looks-secondary);\n  opacity: 0.9;\n}\n\n.sa-agent-tool-allow-all {\n  border-style: dashed;\n}\n\n/* Standalone Code Edit & Side-by-Side Split Diff */\n.sa-agent-code-edit {\n  display: flex;\n  flex-direction: column;\n  width: 100%;\n  box-sizing: border-box;\n  margin: 6px 0 10px 0;\n  border: none;\n  background: transparent;\n  font-family: Consolas, Monaco, 'Courier New', monospace;\n  font-size: 11px;\n}\n\n.sa-agent-code-edit-header {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  padding: 4px 0 6px 0;\n  font-size: 11px;\n  font-weight: 700;\n  color: var(--text-primary);\n  font-family: Consolas, Monaco, 'Courier New', monospace;\n  user-select: none;\n}\n\n.sa-agent-code-edit-title {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n}\n\n.sa-agent-code-edit-label {\n  color: var(--text-primary);\n  letter-spacing: 0.5px;\n}\n\n.sa-agent-code-edit-arrow {\n  color: var(--looks-secondary, #4c97ff);\n  font-weight: bold;\n}\n\n.sa-agent-code-edit-target {\n  color: var(--looks-secondary, #4c97ff);\n}\n\n.sa-agent-code-edit-meta {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n}\n\n.sa-agent-code-edit-stats {\n  display: flex;\n  gap: 6px;\n  font-weight: bold;\n  font-size: 11px;\n}\n\n.sa-agent-code-edit-status {\n  display: inline-block;\n  padding: 1px 6px;\n  border-radius: 4px;\n  font-size: 10px;\n  font-weight: bold;\n  text-transform: capitalize;\n}\n\n.sa-agent-code-edit-status.sa-agent-status-ok {\n  background: rgba(46, 160, 67, 0.15);\n  color: #2e9e4f;\n}\n\n.sa-agent-code-edit-status.sa-agent-status-awaiting {\n  background: rgba(217, 119, 6, 0.15);\n  color: #d97706;\n}\n\n.sa-agent-code-edit-status.sa-agent-status-denied,\n.sa-agent-code-edit-status.sa-agent-status-error {\n  background: rgba(207, 34, 46, 0.15);\n  color: #cf222e;\n}\n\n.sa-agent-code-edit-content {\n  width: 100%;\n  max-height: 420px;\n  overflow-y: auto;\n  overflow-x: hidden;\n  border-radius: 4px;\n  background: transparent;\n}\n\n.sa-agent-split-table {\n  display: flex;\n  flex-direction: column;\n  width: 100%;\n  min-width: 100%;\n}\n\n.sa-agent-split-row {\n  display: flex;\n  align-items: stretch;\n  width: 100%;\n  min-height: 20px;\n  line-height: 20px;\n  font-family: Consolas, Monaco, 'Courier New', monospace;\n  font-size: 11px;\n  border-radius: 2px;\n}\n\n.sa-agent-split-row:hover {\n  background-color: rgba(0, 0, 0, 0.03);\n}\n\n.sa-agent-split-left {\n  flex: 1;\n  min-width: 0;\n  box-sizing: border-box;\n  display: flex;\n  align-items: flex-start;\n  padding: 0 4px 0 0;\n  border-radius: 2px 0 0 2px;\n}\n\n.sa-agent-split-divider {\n  width: 16px;\n  min-width: 16px;\n  flex-shrink: 0;\n  text-align: center;\n  user-select: none;\n  color: var(--text-primary);\n  opacity: 0.35;\n  font-weight: 300;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n}\n\n.sa-agent-split-right {\n  flex: 1;\n  min-width: 0;\n  box-sizing: border-box;\n  display: flex;\n  align-items: flex-start;\n  padding: 0 0 0 4px;\n  border-radius: 0 2px 2px 0;\n}\n\n.sa-agent-split-mark {\n  width: 14px;\n  min-width: 14px;\n  flex-shrink: 0;\n  text-align: center;\n  user-select: none;\n  font-weight: bold;\n}\n\n.sa-agent-split-mark.is-add {\n  color: #2e9e4f;\n}\n\n.sa-agent-split-mark.is-mod {\n  color: #0969da;\n}\n\n.sa-agent-split-mark.is-del {\n  color: #cf222e;\n}\n\n.sa-agent-split-lineno {\n  width: 26px;\n  min-width: 26px;\n  flex-shrink: 0;\n  text-align: right;\n  padding-right: 6px;\n  user-select: none;\n  color: var(--text-primary);\n  opacity: 0.4;\n  font-size: 10px;\n}\n\n/* Wrap long lines inside each column so the center divider, row backgrounds\n   and line numbers stay aligned even in a narrow chat panel. */\n.sa-agent-split-text {\n  flex: 1;\n  min-width: 0;\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n  tab-size: 4;\n  color: var(--text-primary);\n}\n\n.sa-agent-split-left.is-del {\n  background-color: rgba(248, 81, 73, 0.15);\n}\n\n.sa-agent-split-left.is-del .sa-agent-split-lineno {\n  color: #cf222e;\n  opacity: 0.8;\n}\n\n.sa-agent-split-right.is-add {\n  background-color: rgba(46, 160, 67, 0.15);\n}\n\n.sa-agent-split-right.is-mod {\n  background-color: rgba(9, 105, 218, 0.12);\n}\n\n.sa-agent-split-hunk-header {\n  padding: 2px 4px;\n  color: var(--text-primary);\n  opacity: 0.55;\n  font-size: 10px;\n  user-select: none;\n  margin: 2px 0;\n}\n\n.sa-agent-code-edit-script-title {\n  padding: 4px 0 2px 0;\n  font-weight: 600;\n  font-size: 10px;\n  color: var(--text-primary);\n  opacity: 0.75;\n}\n\n.sa-agent-code-edit-approval {\n  margin-top: 6px;\n  padding: 6px 0;\n}\n\n.sa-agent-code-edit-empty {\n  padding: 6px 0;\n  opacity: 0.5;\n  font-style: italic;\n  font-size: 11px;\n}\n\n.sa-agent-code-edit-error {\n  margin-top: 4px;\n  padding: 4px 6px;\n  border-radius: 4px;\n  background: rgba(207, 34, 46, 0.1);\n  color: #cf222e;\n  font-size: 11px;\n}\n\n/* Diff Review Card */\n.sa-agent-diff-card {\n  display: flex;\n  flex-direction: column;\n  width: 100%;\n  box-sizing: border-box;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 6px;\n  overflow: hidden;\n  background: var(--ui-white);\n  font-family: Consolas, Monaco, 'Courier New', monospace;\n  font-size: 11px;\n}\n\n.sa-agent-diff-header {\n  display: flex;\n  flex-wrap: wrap;\n  justify-content: space-between;\n  align-items: center;\n  gap: 4px;\n  padding: 4px 8px;\n  background: rgba(0, 0, 0, 0.04);\n  border-bottom: 1px solid var(--ui-black-transparent);\n  font-size: 11px;\n  font-weight: 600;\n}\n\n.sa-agent-diff-title {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n}\n\n.sa-agent-diff-target-badge {\n  display: inline-block;\n  padding: 1px 6px;\n  border-radius: 4px;\n  background: var(--ui-primary-transparent);\n  color: var(--looks-secondary);\n  font-size: 10px;\n  font-weight: bold;\n}\n\n.sa-agent-diff-header-text {\n  color: var(--text-primary);\n}\n\n.sa-agent-diff-stats {\n  display: flex;\n  gap: 6px;\n  font-weight: bold;\n  font-size: 11px;\n}\n\n.sa-agent-diff-stat-add {\n  color: #2e9e4f;\n}\n\n.sa-agent-diff-stat-del {\n  color: #cf222e;\n}\n\n.sa-agent-diff-view-toggle {\n  display: inline-flex;\n  overflow: hidden;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n}\n\n.sa-agent-diff-view-button {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 24px;\n  height: 22px;\n  padding: 0;\n  border: 0;\n  border-right: 1px solid var(--ui-black-transparent);\n  color: var(--text-primary);\n  background: transparent;\n  opacity: 0.55;\n  cursor: pointer;\n}\n\n.sa-agent-diff-view-icon {\n  width: 14px;\n  height: 14px;\n  filter: none;\n}\n\n.sa-agent-diff-view-button:last-child {\n  border-right: 0;\n}\n\n.sa-agent-diff-view-button:hover {\n  background: var(--ui-primary-transparent);\n  opacity: 0.85;\n}\n\n.sa-agent-diff-view-button.is-active {\n  color: var(--looks-secondary);\n  background: var(--ui-primary-transparent);\n  opacity: 1;\n}\n\n.sa-agent-blocks-view {\n  display: none;\n  box-sizing: border-box;\n  max-height: 460px;\n  padding: 8px;\n  overflow: auto;\n  background: var(--ui-white);\n}\n\n.sa-agent-blocks-grid {\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n}\n\n.sa-agent-blocks-section {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  min-width: 0;\n}\n\n.sa-agent-blocks-label {\n  font-size: 10px;\n  font-weight: bold;\n  opacity: 0.8;\n}\n\n.sa-agent-blocks-section.is-before .sa-agent-blocks-label {\n  color: #cf222e;\n}\n\n.sa-agent-blocks-section.is-after .sa-agent-blocks-label {\n  color: #2e9e4f;\n}\n\n.sa-agent-blocks-svg {\n  max-width: 100%;\n  height: auto;\n}\n\n.sa-agent-blocks-empty,\n.sa-agent-blocks-error {\n  font-size: 11px;\n  line-height: 1.4;\n  opacity: 0.75;\n}\n\n.sa-agent-blocks-error {\n  color: #cf222e;\n  overflow-wrap: anywhere;\n}\n\n.sa-agent-blocks-fallback {\n  max-height: 220px;\n  margin: 4px 0 0;\n  padding: 8px;\n  overflow: auto;\n  border-radius: 4px;\n  background: rgba(0, 0, 0, 0.08);\n  font-family: 'Courier New', monospace;\n  font-size: 11px;\n  white-space: pre;\n}\n\n.sa-agent-diff-body {\n  max-height: 220px;\n  overflow-y: auto;\n  overflow-x: auto;\n  background: var(--ui-white);\n}\n\n.sa-agent-diff-script {\n  border-bottom: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-diff-script:last-child {\n  border-bottom: none;\n}\n\n.sa-agent-diff-script-header {\n  display: flex;\n  justify-content: space-between;\n  align-items: center;\n  padding: 3px 8px;\n  background: rgba(0, 0, 0, 0.02);\n  border-bottom: 1px solid rgba(0, 0, 0, 0.03);\n  font-weight: 600;\n  font-size: 11px;\n  color: var(--text-primary);\n}\n\n.sa-agent-diff-script-badge {\n  font-size: 9px;\n  padding: 1px 4px;\n  border-radius: 3px;\n  font-weight: bold;\n}\n\n.sa-agent-diff-script-badge.is-new {\n  background: rgba(46, 160, 67, 0.18);\n  color: #2e9e4f;\n}\n\n.sa-agent-diff-script-badge.is-delete {\n  background: rgba(207, 34, 46, 0.18);\n  color: #cf222e;\n}\n\n.sa-agent-diff-script-badge.is-modified {\n  background: rgba(9, 105, 218, 0.18);\n  color: #0969da;\n}\n\n.sa-agent-diff-lines {\n  display: flex;\n  flex-direction: column;\n}\n\n.sa-agent-diff-hunk-header {\n  padding: 2px 8px;\n  background: rgba(9, 105, 218, 0.08);\n  color: var(--text-primary);\n  opacity: 0.65;\n  font-size: 10px;\n  border-top: 1px solid rgba(0, 0, 0, 0.04);\n  border-bottom: 1px solid rgba(0, 0, 0, 0.04);\n}\n\n.sa-agent-diff-line {\n  display: flex;\n  align-items: baseline;\n  min-height: 18px;\n  line-height: 18px;\n  white-space: pre;\n}\n\n.sa-agent-diff-line-add {\n  background-color: rgba(46, 160, 67, 0.15);\n}\n\n.sa-agent-diff-line-del {\n  background-color: rgba(248, 81, 73, 0.15);\n}\n\n.sa-agent-diff-line-same {\n  background-color: transparent;\n  opacity: 0.85;\n}\n\n.sa-agent-diff-lineno {\n  width: 26px;\n  min-width: 26px;\n  text-align: right;\n  padding-right: 6px;\n  user-select: none;\n  color: var(--text-primary);\n  opacity: 0.35;\n  font-size: 10px;\n}\n\n.sa-agent-diff-prefix {\n  width: 14px;\n  min-width: 14px;\n  text-align: center;\n  user-select: none;\n  font-weight: bold;\n}\n\n.sa-agent-diff-line-add .sa-agent-diff-prefix {\n  color: #2e9e4f;\n}\n\n.sa-agent-diff-line-del .sa-agent-diff-prefix {\n  color: #cf222e;\n}\n\n.sa-agent-diff-text {\n  flex: 1;\n  padding-right: 8px;\n  tab-size: 4;\n  color: var(--text-primary);\n}\n\n.sa-agent-diff-empty {\n  padding: 8px;\n  text-align: center;\n  opacity: 0.6;\n  font-style: italic;\n  color: var(--text-primary);\n}\n\n.sa-agent-trace-dot {\n  width: 6px;\n  height: 6px;\n  flex-shrink: 0;\n  border-radius: 50%;\n  background: var(--ui-black-transparent);\n}\n\n.sa-agent-trace-ok .sa-agent-trace-dot {\n  background: #2e9e4f;\n}\n\n.sa-agent-trace-error .sa-agent-trace-dot,\n.sa-agent-trace-denied .sa-agent-trace-dot {\n  background: #d93025;\n}\n\n.sa-agent-trace-pending .sa-agent-trace-dot,\n.sa-agent-trace-awaiting .sa-agent-trace-dot {\n  background: var(--looks-secondary);\n  animation: sa-agent-pulse 1s ease-in-out infinite;\n}\n\n.sa-agent-tool-write {\n  border-left: 2px solid var(--looks-secondary);\n}\n\n.sa-agent-session-write span {\n  font-weight: bold;\n}\n\n@keyframes sa-agent-pulse {\n  0%,\n  100% {\n    opacity: 0.25;\n  }\n  50% {\n    opacity: 1;\n  }\n}\n\n.sa-agent-trace-pre {\n  max-height: 160px;\n  margin: 4px 0 0;\n  padding: 6px;\n  overflow: auto;\n  border-radius: 4px;\n  background: rgba(0, 0, 0, 0.06);\n  font-family: 'Courier New', monospace;\n  font-size: 10px;\n  line-height: 1.4;\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n}\n\n.sa-agent-status {\n  flex-shrink: 0;\n  font-size: 11px;\n  line-height: 1.4;\n  color: var(--text-primary);\n  opacity: 0.75;\n  overflow-wrap: anywhere;\n}\n\n.sa-agent-status.sa-agent-status-error {\n  color: #d93025;\n  opacity: 1;\n}\n\n.sa-agent-context-bar {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  flex-shrink: 0;\n  flex-wrap: wrap;\n  font-size: 10px;\n  color: var(--text-primary);\n}\n\n.sa-agent-compress-button {\n  min-height: 20px;\n  padding: 0 6px;\n  font-size: 10px;\n  flex-shrink: 0;\n}\n\n.sa-agent-composer {\n  flex-shrink: 0;\n  padding: 8px 10px 10px;\n  border-top: 1px solid var(--ui-black-transparent);\n  background: var(--ui-white);\n}\n\n.sa-agent-composer-card {\n  display: flex;\n  flex-direction: column;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 6px;\n  background: var(--ui-white);\n  padding: 5px 6px 4px;\n  box-sizing: border-box;\n  transition:\n    border-color 0.15s ease,\n    box-shadow 0.15s ease;\n}\n\n.sa-agent-composer-card:focus-within {\n  border-color: var(--looks-secondary);\n  box-shadow: 0 0 0 1px var(--looks-secondary);\n}\n\n.sa-agent-input {\n  width: 100%;\n  min-width: 0;\n  height: 20px;\n  min-height: 20px;\n  max-height: 160px;\n  padding: 0 4px;\n  overflow-y: hidden;\n  resize: none;\n  border: 0;\n  outline: none;\n  color: var(--text-primary);\n  background: transparent;\n  box-sizing: border-box;\n  font-family: inherit;\n  font-size: 12px;\n  line-height: 20px;\n  vertical-align: middle;\n}\n\n.sa-agent-input::placeholder {\n  color: var(--text-primary);\n  opacity: 0.45;\n  line-height: 20px;\n}\n\n.sa-agent-composer-toolbar {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding-top: 4px;\n  margin-top: 4px;\n  border-top: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-composer-toolbar-left {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  min-width: 0;\n  flex: 1;\n}\n\n.sa-agent-composer-toolbar-right {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  flex-shrink: 0;\n}\n\n.sa-agent-mode-button {\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  height: 24px;\n  padding: 0 7px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 11px;\n  font-weight: 500;\n  white-space: nowrap;\n  user-select: none;\n  transition: all 0.15s ease;\n}\n\n.sa-agent-mode-icon {\n  width: 13px;\n  height: 13px;\n  flex-shrink: 0;\n  transition: filter 0.15s ease;\n}\n\n.sa-agent-mode-button:hover {\n  background: var(--ui-primary-transparent);\n  border-color: var(--looks-secondary);\n}\n\n.sa-agent-mode-button:active {\n  transform: scale(0.96);\n}\n\n.sa-agent-mode-button.sa-agent-mode-build {\n  color: #ffffff;\n  border-color: var(--looks-secondary);\n  background: var(--looks-secondary);\n  font-weight: 600;\n}\n\n.sa-agent-mode-button.sa-agent-mode-build .sa-agent-mode-icon {\n  filter: brightness(0) invert(1) !important;\n}\n\n.sa-agent-mode-button.sa-agent-mode-build:hover {\n  filter: brightness(1.08);\n}\n\n.sa-agent-mode-button.sa-agent-mode-plan {\n  color: var(--text-primary);\n  opacity: 0.85;\n}\n\n.sa-agent-mode-button.sa-agent-mode-plan .sa-agent-mode-icon {\n  filter: grayscale(100%);\n}\n\n.sa-agent-mode-button.sa-agent-mode-plan:hover .sa-agent-mode-icon {\n  filter: none !important;\n}\n\n.sa-agent-model-select-wrapper {\n  position: relative;\n  display: inline-flex;\n  align-items: center;\n  flex: 0 1 auto;\n  min-width: 0;\n  max-width: none;\n}\n\n.sa-agent-model-select {\n  height: 24px;\n  width: auto;\n  min-width: 0;\n  max-width: none;\n  padding: 0 18px 0 7px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  outline: none;\n  color: var(--text-primary);\n  background-color: var(--ui-white);\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 11px;\n  font-weight: 500;\n  white-space: nowrap;\n  appearance: none;\n  -webkit-appearance: none;\n  transition:\n    border-color 0.15s ease,\n    background-color 0.15s ease;\n}\n\n.sa-agent-model-select:hover {\n  border-color: var(--looks-secondary);\n  background-color: var(--ui-primary-transparent);\n}\n\n.sa-agent-model-select:focus {\n  border-color: var(--looks-secondary);\n  box-shadow: 0 0 0 1px var(--looks-secondary);\n}\n\n/* 显式定义下拉展开选项的文字颜色与背景，杜绝因系统深浅色差异导致白底浅灰字或可读性差的问题 */\n.sa-agent-model-select option {\n  color: var(--text-primary) !important;\n  background-color: var(--ui-white) !important;\n  font-size: 12px;\n  font-weight: normal;\n  padding: 4px 8px;\n}\n\n.sa-agent-model-select option:checked {\n  color: var(--looks-secondary) !important;\n  background-color: var(--ui-primary-transparent) !important;\n  font-weight: 600;\n}\n\n.sa-agent-model-select-wrapper::after {\n  content: '';\n  position: absolute;\n  right: 6px;\n  pointer-events: none;\n  width: 0;\n  height: 0;\n  border-left: 3.5px solid transparent;\n  border-right: 3.5px solid transparent;\n  border-top: 4px solid var(--text-primary);\n  opacity: 0.6;\n  transition: opacity 0.15s ease;\n}\n\n.sa-agent-model-select-wrapper:hover::after {\n  opacity: 0.9;\n}\n\n.sa-agent-button {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: 4px;\n  height: 24px;\n  min-height: 24px;\n  padding: 0 10px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 12px;\n  font-weight: 600;\n  white-space: nowrap;\n  transition:\n    opacity 0.15s ease,\n    background 0.15s ease,\n    transform 0.1s ease;\n}\n\n.sa-agent-button:disabled {\n  opacity: 0.45;\n  cursor: not-allowed;\n}\n\n.sa-agent-button:active:not(:disabled) {\n  transform: scale(0.96);\n}\n\n.sa-agent-button-primary {\n  color: #ffffff;\n  background: var(--looks-secondary);\n  border-color: transparent;\n}\n\n.sa-agent-button-primary:hover:not(:disabled) {\n  filter: brightness(1.08);\n  opacity: 0.95;\n}\n\n.sa-agent-button-secondary {\n  color: var(--text-primary);\n  background: transparent;\n}\n\n.sa-agent-button-secondary:hover:not(:disabled) {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-stop-button {\n  color: #d93025;\n  border-color: rgba(217, 48, 37, 0.3);\n}\n\n.sa-agent-stop-button:hover:not(:disabled) {\n  background: rgba(217, 48, 37, 0.08);\n}\n\n.sa-agent-message-meta {\n  display: flex;\n  align-items: center;\n  gap: 5px;\n  margin-top: 4px;\n  font-size: 10px;\n  color: var(--text-primary);\n  opacity: 0.65;\n}\n\n.sa-agent-meta-badge {\n  display: inline-flex;\n  align-items: center;\n  gap: 3px;\n  padding: 1px 5px;\n  border-radius: 3px;\n  background: var(--ui-black-transparent);\n  font-size: 10px;\n  line-height: 1.3;\n}\n\n.sa-agent-meta-icon {\n  width: 11px;\n  height: 11px;\n  flex-shrink: 0;\n}\n\n.sa-agent-meta-mode-build {\n  color: var(--looks-secondary);\n  background: var(--ui-primary-transparent);\n  font-weight: 600;\n}\n\n.sa-agent-meta-mode-build .sa-agent-meta-icon {\n  filter: none !important;\n}\n\n.sa-agent-meta-mode-plan {\n  color: var(--text-primary);\n  background: var(--ui-black-transparent);\n}\n\n.sa-agent-meta-mode-plan .sa-agent-meta-icon {\n  filter: grayscale(100%);\n}\n\n.addons-side-bar .sa-agent-header {\n  padding: 6px 8px;\n}\n\n.addons-side-bar .sa-agent-heading {\n  font-size: 12px;\n}\n\n.addons-side-bar .sa-agent-messages {\n  padding: 8px;\n}\n\n.addons-side-bar .sa-agent-composer {\n  padding: 6px 6px 8px;\n}\n\n.addons-side-bar .sa-agent-message-role {\n  display: none;\n}\n\n.addons-side-bar .sa-agent-bubble {\n  max-width: 100%;\n}\n\n.addons-side-bar .sa-agent-button {\n  min-height: 24px;\n  padding: 0 7px;\n}\n\n.addons-side-bar .sa-agent-input {\n  height: 20px;\n  min-height: 20px;\n  max-height: 120px;\n  padding: 0 4px;\n  font-size: 12px;\n  line-height: 20px;\n}\n\n.sa-agent-toggle-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n}\n\n.sa-agent-toggle-label {\n  font-size: 12px;\n  color: var(--text-primary-transparent);\n}\n\n.addons-bottom-panel-button-bar .sa-agent-toggle-button {\n  box-sizing: border-box;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  gap: 6px;\n  height: 24px;\n  min-height: 24px;\n  margin: 0;\n  padding: 0 12px;\n  border: 0;\n  border-top: 2px solid transparent;\n  border-right: 1px solid var(--ui-black-transparent);\n  border-bottom: 0;\n  border-left: 2px solid transparent;\n  border-radius: 0;\n  color: var(--text-primary-transparent);\n  background: var(--ui-white);\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 12px;\n  font-weight: normal;\n  line-height: 1;\n  white-space: nowrap;\n  transition: none;\n}\n\n.addons-bottom-panel-button-bar .sa-agent-toggle-button:hover {\n  background: var(--ui-primary);\n}\n\n.addons-bottom-panel-button-bar .sa-agent-toggle-button.sa-agent-toggle-active {\n  color: var(--looks-secondary) !important;\n  background: var(--ui-white) !important;\n  border-bottom: 2px solid var(--looks-secondary) !important;\n  font-weight: bold !important;\n}\n\n.addons-bottom-panel-button-bar .sa-agent-toggle-button.sa-agent-toggle-active:hover {\n  background: var(--ui-white) !important;\n}\n\n.addons-bottom-panel-button-bar .sa-agent-toggle-button.sa-agent-toggle-active .sa-agent-toggle-label {\n  color: var(--looks-secondary) !important;\n  font-weight: bold !important;\n}\n\n.addons-bottom-panel-button-bar .sa-agent-toggle-button .sa-agent-toggle-icon {\n  width: 16px !important;\n  height: 16px !important;\n  margin: 0 !important;\n  filter: grayscale(100%) !important;\n  transition: filter 0.2s ease !important;\n}\n\n/* 仅在激活状态下图标恢复主题色，hover 状态保持灰度 */\n.addons-bottom-panel-button-bar .sa-agent-toggle-button.sa-agent-toggle-active .sa-agent-toggle-icon {\n  filter: none !important;\n}\n\n/* VSCode 布局下的侧边栏按钮样式 - 严格对齐 SPA、AddToBar 与 Terminal 规范 */\n.sa-agent-toggle-tab.vscode-tab,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab {\n  box-sizing: border-box;\n  display: flex;\n  flex-direction: column;\n  align-items: center;\n  justify-content: center;\n  width: 40px;\n  height: 40px !important;\n  min-width: 40px;\n  min-height: 40px !important;\n  flex-grow: 0;\n  flex-shrink: 0;\n  padding: 5px 0 !important;\n  margin: 0 !important;\n  border: 0 !important;\n  border-radius: 0 !important;\n  color: inherit;\n  background-color: transparent !important;\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 0;\n  line-height: 0;\n  outline: none;\n  appearance: none;\n  position: relative;\n  transition: none;\n}\n\n.sa-agent-toggle-tab.vscode-tab:hover,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab:hover {\n  border-color: transparent !important;\n}\n\n/* VSCode 侧边栏按钮图标 - 默认未激活状态为 100% 灰度 */\n.sa-agent-toggle-tab.vscode-tab .sa-agent-toggle-icon,\n.sa-agent-toggle-tab.vscode-tab img,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab .sa-agent-toggle-icon,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab img {\n  width: 22px;\n  height: auto;\n  margin: 0 !important;\n  filter: grayscale(100%);\n  -webkit-filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\n/* VSCode 侧边栏按钮 hover 状态：规范只提升亮度（brightness(150%)），保持灰度，不包含饱和度 */\n.sa-agent-toggle-tab.vscode-tab:not(.sa-agent-toggle-active):not(.is-selected):hover .sa-agent-toggle-icon,\n.sa-agent-toggle-tab.vscode-tab:not(.sa-agent-toggle-active):not(.is-selected):hover img,\n[class*='tabs'][class*='vscodeList']\n  .sa-agent-toggle-tab.vscode-tab:not(.sa-agent-toggle-active):not(.is-selected):hover\n  .sa-agent-toggle-icon,\n[class*='tabs'][class*='vscodeList']\n  .sa-agent-toggle-tab.vscode-tab:not(.sa-agent-toggle-active):not(.is-selected):hover\n  img {\n  filter: brightness(150%) grayscale(100%) !important;\n  -webkit-filter: brightness(150%) grayscale(100%) !important;\n}\n\n.sa-agent-toggle-tab.vscode-tab:focus-visible,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab:focus-visible {\n  outline: 2px solid var(--looks-secondary);\n  outline-offset: -2px;\n}\n\n/* VSCode 布局下按钮激活/选中状态：背景变白，左侧呈现主题强调色指示条 */\n.sa-agent-toggle-tab.vscode-tab.sa-agent-toggle-active,\n.sa-agent-toggle-tab.vscode-tab.is-selected,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab.sa-agent-toggle-active,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab.is-selected {\n  background-color: var(--ui-white) !important;\n  box-shadow: inset 3px 0px 0px 0px var(--looks-secondary) !important;\n}\n\n/* 激活状态下图标恢复主题色（移除灰度，展现饱和度） */\n.sa-agent-toggle-tab.vscode-tab.sa-agent-toggle-active .sa-agent-toggle-icon,\n.sa-agent-toggle-tab.vscode-tab.sa-agent-toggle-active img,\n.sa-agent-toggle-tab.vscode-tab.is-selected .sa-agent-toggle-icon,\n.sa-agent-toggle-tab.vscode-tab.is-selected img,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab.sa-agent-toggle-active .sa-agent-toggle-icon,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab.sa-agent-toggle-active img,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab.is-selected .sa-agent-toggle-icon,\n[class*='tabs'][class*='vscodeList'] .sa-agent-toggle-tab.vscode-tab.is-selected img {\n  filter: grayscale(0%) !important;\n  -webkit-filter: grayscale(0%) !important;\n}\n\n.sa-agent-settings-panel {\n  display: none;\n  flex: 1;\n  flex-direction: column;\n  min-height: 0;\n  overflow-y: auto;\n  box-sizing: border-box;\n  padding: 10px 12px 12px;\n  color: var(--text-primary);\n  background: var(--ui-white);\n}\n\n.sa-agent-settings-header {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  flex-shrink: 0;\n  padding-bottom: 8px;\n  margin-bottom: 12px;\n  border-bottom: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-settings-back {\n  box-sizing: border-box;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 24px;\n  height: 24px;\n  min-width: 24px;\n  padding: 0;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  transition: all 0.15s ease;\n}\n\n.sa-agent-settings-back:hover {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-settings-back:active {\n  transform: scale(0.95);\n}\n\n.sa-agent-settings-back-icon {\n  width: 16px;\n  height: 16px;\n  flex-shrink: 0;\n  filter: grayscale(100%);\n  transition: filter 0.2s ease;\n}\n\n.sa-agent-settings-back:hover .sa-agent-settings-back-icon {\n  filter: none !important;\n}\n\n.sa-agent-settings-title {\n  font-size: 13px;\n  font-weight: bold;\n}\n\n.addons-bottom-panel .sa-agent-settings-panel {\n  width: 100%;\n  max-width: 960px;\n  align-self: center;\n}\n\n.addons-side-bar .sa-agent-settings-panel {\n  padding: 8px;\n}\n\n.sa-agent-settings {\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n}\n\n.sa-agent-settings-field {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n}\n\n.sa-agent-settings-field-toggle {\n  flex-direction: row;\n  align-items: center;\n  justify-content: space-between;\n  gap: 12px;\n  cursor: pointer;\n}\n\n.sa-agent-settings-label {\n  font-size: 12px;\n  font-weight: bold;\n  color: var(--text-primary);\n}\n\n.sa-agent-all-conversations {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  max-height: 180px;\n  overflow-y: auto;\n  padding: 4px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  background: var(--ui-white);\n}\n\n.sa-agent-all-conversation {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  padding: 4px 6px;\n  border-radius: 4px;\n}\n\n.sa-agent-all-conversation-current {\n  background: rgba(76, 151, 255, 0.12);\n}\n\n.sa-agent-all-conversation-main {\n  display: flex;\n  flex-direction: column;\n  min-width: 0;\n  flex: 1;\n}\n\n.sa-agent-all-conversation-title {\n  font-size: 12px;\n  color: var(--text-primary);\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n}\n\n.sa-agent-all-conversation-meta {\n  font-size: 10px;\n  color: var(--text-primary);\n  opacity: 0.6;\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n}\n\n.sa-agent-all-conversation-delete {\n  flex: 0 0 auto;\n}\n\n.sa-agent-all-conversation-icon {\n  width: 12px;\n  height: 12px;\n}\n\n.sa-agent-settings-input {\n  box-sizing: border-box;\n  width: 100%;\n  min-height: 32px;\n  padding: 6px 8px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  outline: none;\n  color: var(--text-primary);\n  background: var(--ui-white);\n  font-family: inherit;\n  font-size: 12px;\n  transition: none;\n}\n\n.sa-agent-settings-input:focus {\n  border-color: var(--looks-secondary);\n}\n\n.sa-agent-settings-checkbox {\n  flex-shrink: 0;\n  width: 16px;\n  height: 16px;\n  margin: 2px 0;\n  align-self: flex-start;\n  cursor: pointer;\n}\n\n.sa-agent-settings-textarea {\n  min-height: 100px;\n  resize: vertical;\n  font-family: 'Courier New', monospace;\n}\n\n.sa-agent-settings-select {\n  height: auto;\n  min-height: 28px;\n  padding: 4px 6px;\n  cursor: pointer;\n}\n\n.sa-agent-settings-note {\n  font-size: 11px;\n  line-height: 1.4;\n  opacity: 0.7;\n}\n\n.sa-agent-settings-hint {\n  font-size: 11px;\n  line-height: 1.4;\n  opacity: 0.7;\n  overflow-wrap: anywhere;\n}\n\n.sa-agent-settings-request-json {\n  box-sizing: border-box;\n  max-height: 260px;\n  margin: 0;\n  padding: 8px;\n  overflow: auto;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  background: rgba(0, 0, 0, 0.08);\n  color: var(--text-primary);\n  font-family: 'Courier New', monospace;\n  font-size: 11px;\n  line-height: 1.5;\n  white-space: pre;\n}\n\n.sa-agent-settings-error {\n  color: #d93025;\n  font-size: 12px;\n}\n\n.sa-agent-settings-buttons {\n  display: flex;\n  justify-content: flex-end;\n  gap: 8px;\n  padding-top: 4px;\n}\n\n/* 内部滚动条统一规范：细长矩形（无圆角，现代 IDE 极简风格） */\n.sa-agent-container *::-webkit-scrollbar,\n.sa-agent-messages::-webkit-scrollbar,\n.sa-agent-settings-panel::-webkit-scrollbar,\n.sa-agent-conversation-list::-webkit-scrollbar,\n.sa-agent-session-panel::-webkit-scrollbar {\n  width: 4px !important;\n  height: 4px !important;\n}\n\n.sa-agent-container *::-webkit-scrollbar-track,\n.sa-agent-messages::-webkit-scrollbar-track,\n.sa-agent-settings-panel::-webkit-scrollbar-track,\n.sa-agent-conversation-list::-webkit-scrollbar-track,\n.sa-agent-session-panel::-webkit-scrollbar-track {\n  background: transparent !important;\n}\n\n.sa-agent-container *::-webkit-scrollbar-thumb,\n.sa-agent-messages::-webkit-scrollbar-thumb,\n.sa-agent-settings-panel::-webkit-scrollbar-thumb,\n.sa-agent-conversation-list::-webkit-scrollbar-thumb,\n.sa-agent-session-panel::-webkit-scrollbar-thumb {\n  border-radius: 0 !important;\n  background: rgba(128, 128, 128, 0.35) !important;\n  transition: background 0.15s ease;\n}\n\n.sa-agent-container *::-webkit-scrollbar-thumb:hover,\n.sa-agent-messages::-webkit-scrollbar-thumb:hover,\n.sa-agent-settings-panel::-webkit-scrollbar-thumb:hover,\n.sa-agent-conversation-list::-webkit-scrollbar-thumb:hover,\n.sa-agent-session-panel::-webkit-scrollbar-thumb:hover {\n  background: rgba(128, 128, 128, 0.6) !important;\n}\n\n.sa-agent-container *::-webkit-scrollbar-corner {\n  background: transparent !important;\n}\n\n.sa-agent-container,\n.sa-agent-container * {\n  scrollbar-width: thin;\n  scrollbar-color: rgba(128, 128, 128, 0.35) transparent;\n}\n\n.sa-agent-md-table-wrap {\n  max-width: 100%;\n  margin: 8px 0;\n  overflow-x: auto;\n  -webkit-overflow-scrolling: touch;\n}\n\n.sa-agent-md-table {\n  width: max-content;\n  min-width: 100%;\n  border-collapse: collapse;\n  font-size: 12px;\n  line-height: 1.5;\n}\n\n.sa-agent-md-table th,\n.sa-agent-md-table td {\n  padding: 4px 8px;\n  border: 1px solid var(--ui-black-transparent);\n  text-align: left;\n  vertical-align: top;\n}\n\n.sa-agent-md-table th {\n  font-weight: bold;\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-md-table tr:nth-child(even) td {\n  background: rgba(0, 0, 0, 0.04);\n}\n\n.sa-agent-md-table pre,\n.sa-agent-md-table code {\n  white-space: pre-wrap;\n}\n\n.sa-agent-md-task {\n  width: 14px;\n  height: 14px;\n  margin: 0 6px 0 0;\n  vertical-align: middle;\n  cursor: default;\n  accent-color: var(--looks-secondary);\n}\n\n.sa-agent-md-image {\n  display: inline-block;\n  padding: 1px 6px;\n  border: 1px dashed var(--ui-black-transparent);\n  border-radius: 3px;\n  font-size: 12px;\n  opacity: 0.85;\n}\n\n/* Scrathon converter & debug window (standalone, draggable) */\n.sa-agent-scrathon-window {\n  position: fixed;\n  top: 90px;\n  left: 90px;\n  display: none;\n  flex-direction: column;\n  width: 560px;\n  height: 480px;\n  min-width: 360px;\n  min-height: 280px;\n  box-sizing: border-box;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 8px;\n  background: var(--ui-white);\n  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);\n  color: var(--text-primary);\n  z-index: 1000;\n  overflow: hidden;\n  resize: both;\n}\n\n.sa-agent-scrathon-header {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-shrink: 0;\n  padding: 8px 12px;\n  border-bottom: 1px solid var(--ui-black-transparent);\n  background: var(--ui-primary-transparent);\n  cursor: move;\n  user-select: none;\n}\n\n.sa-agent-scrathon-title {\n  font-size: 13px;\n  font-weight: bold;\n}\n\n.sa-agent-scrathon-close {\n  border: none;\n  background: none;\n  color: inherit;\n  font-size: 20px;\n  line-height: 1;\n  padding: 0 4px;\n  cursor: pointer;\n}\n\n.sa-agent-scrathon-body {\n  display: flex;\n  flex: 1;\n  flex-direction: column;\n  gap: 8px;\n  min-height: 0;\n  padding: 10px;\n}\n\n.sa-agent-scrathon-toolbar {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  flex-shrink: 0;\n  flex-wrap: wrap;\n}\n\n.sa-agent-scrathon-target-group {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  min-width: 180px;\n}\n\n.sa-agent-scrathon-label {\n  font-size: 12px;\n  font-weight: bold;\n  white-space: nowrap;\n}\n\n.sa-agent-scrathon-select {\n  flex: 1;\n  min-height: 28px;\n  padding: 4px 6px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  background: var(--ui-white);\n  color: var(--text-primary);\n  font-size: 12px;\n}\n\n.sa-agent-scrathon-buttons {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  flex-shrink: 0;\n  flex-wrap: wrap;\n}\n\n.sa-agent-scrathon-editor-header {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  padding: 2px 2px;\n  font-size: 11px;\n}\n\n.sa-agent-scrathon-panel-actions {\n  display: flex;\n  align-items: center;\n  gap: 4px;\n}\n\n.sa-agent-scrathon-panel-btn {\n  border: 1px solid var(--ui-black-transparent);\n  background: var(--ui-white);\n  border-radius: 4px;\n  font-size: 11px;\n  padding: 2px 6px;\n  cursor: pointer;\n  color: var(--text-primary);\n  line-height: 1.2;\n}\n\n.sa-agent-scrathon-panel-btn:hover {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-scrathon-code {\n  flex: 1;\n  min-height: 0;\n  box-sizing: border-box;\n  width: 100%;\n  padding: 8px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 4px;\n  outline: none;\n  resize: none;\n  background: var(--ui-white);\n  color: var(--text-primary);\n  font-family: 'Courier New', monospace;\n  font-size: 12px;\n  line-height: 1.5;\n  white-space: pre;\n  overflow: auto;\n  tab-size: 4;\n}\n\n.sa-agent-scrathon-code:focus {\n  border-color: var(--looks-secondary);\n}\n\n.sa-agent-scrathon-status {\n  flex-shrink: 0;\n  max-height: 90px;\n  margin: 0;\n  padding: 4px 6px;\n  border-radius: 4px;\n  background: rgba(0, 0, 0, 0.03);\n  overflow: auto;\n  font-family: 'Courier New', monospace;\n  font-size: 11px;\n  line-height: 1.4;\n  white-space: pre-wrap;\n  color: var(--text-primary);\n}\n\n.sa-agent-scrathon-status-error {\n  color: #d93025;\n  background: rgba(217, 48, 37, 0.08);\n}\n\n.sa-agent-scrathon-status-success {\n  color: #0d8050;\n  background: rgba(13, 128, 80, 0.08);\n}\n\n.sa-agent-scrathon-window ::-webkit-scrollbar {\n  width: 8px;\n  height: 8px;\n}\n\n.sa-agent-scrathon-window ::-webkit-scrollbar-thumb {\n  border-radius: 0;\n  background: rgba(128, 128, 128, 0.35);\n}\n\n.sa-agent-scrathon-window ::-webkit-scrollbar-thumb:hover {\n  background: rgba(128, 128, 128, 0.6);\n}\n\n/* --- Context dial ------------------------------------------------------- */\n.sa-agent-context-dial {\n  position: relative;\n  display: inline-flex;\n  align-items: center;\n}\n\n.sa-agent-dial-trigger {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 24px;\n  height: 24px;\n  min-width: 24px;\n  padding: 0;\n  border: 1px solid transparent;\n  border-radius: 50%;\n  color: var(--text-primary);\n  background: transparent;\n  cursor: pointer;\n  transition: background 0.15s ease, border-color 0.15s ease;\n}\n\n.sa-agent-dial-trigger:hover,\n.sa-agent-dial-open .sa-agent-dial-trigger {\n  border-color: var(--ui-black-transparent);\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-dial-ring {\n  width: 18px;\n  height: 18px;\n  flex-shrink: 0;\n  transform: rotate(-90deg);\n}\n\n.sa-agent-dial-track {\n  stroke: rgba(128, 128, 128, 0.25);\n}\n\n.sa-agent-dial-value {\n  transition: stroke-dashoffset 0.35s ease, stroke 0.2s ease;\n}\n\n.sa-agent-dial-is-ok .sa-agent-dial-value {\n  stroke: #12b886;\n}\n\n.sa-agent-dial-is-warn .sa-agent-dial-value {\n  stroke: #f59f00;\n}\n\n.sa-agent-dial-is-danger .sa-agent-dial-value {\n  stroke: #f03e3e;\n}\n\n/* Popover ---------------------------------------------------------------- */\n.sa-agent-dial-popover {\n  position: fixed;\n  z-index: 60;\n  box-sizing: border-box;\n  width: 264px;\n  max-width: calc(100vw - 16px);\n  max-height: min(420px, calc(100vh - 24px));\n  overflow-y: auto;\n  padding: 12px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 10px;\n  background: var(--ui-white);\n  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);\n  color: var(--text-primary);\n}\n\n.sa-agent-dial-popover[hidden] {\n  display: none;\n}\n\n.sa-agent-dial-popover-header {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  margin-bottom: 8px;\n}\n\n.sa-agent-dial-popover-title {\n  font-size: 12px;\n  font-weight: bold;\n}\n\n.sa-agent-dial-close {\n  width: 20px;\n  height: 20px;\n  padding: 0;\n  border: none;\n  border-radius: 4px;\n  color: var(--text-primary);\n  background: transparent;\n  font-size: 16px;\n  line-height: 1;\n  cursor: pointer;\n  opacity: 0.6;\n}\n\n.sa-agent-dial-close:hover {\n  background: var(--ui-primary-transparent);\n  opacity: 1;\n}\n\n.sa-agent-dial-summary {\n  display: flex;\n  align-items: baseline;\n  gap: 6px;\n}\n\n.sa-agent-dial-summary-percent {\n  font-size: 20px;\n  font-weight: bold;\n  font-variant-numeric: tabular-nums;\n}\n\n.sa-agent-dial-summary-used {\n  font-size: 11px;\n  opacity: 0.7;\n  font-variant-numeric: tabular-nums;\n}\n\n.sa-agent-dial-source {\n  margin-top: 2px;\n  font-size: 10px;\n  opacity: 0.55;\n}\n\n.sa-agent-dial-bar {\n  display: flex;\n  gap: 2px;\n  height: 6px;\n  margin: 10px 0 8px;\n  border-radius: 3px;\n  overflow: hidden;\n  background: rgba(128, 128, 128, 0.2);\n}\n\n.sa-agent-dial-bar-segment {\n  flex: 0 0 auto;\n  height: 100%;\n  transition: width 0.35s ease;\n}\n\n.sa-agent-dial-bar-system {\n  background: #845ef7;\n}\n\n.sa-agent-dial-bar-tools {\n  background: #12b886;\n}\n\n.sa-agent-dial-bar-messages {\n  background: #f59f00;\n}\n\n.sa-agent-dial-legend {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n}\n\n.sa-agent-dial-legend-row {\n  display: grid;\n  grid-template-columns: 8px 1fr auto;\n  align-items: center;\n  gap: 6px;\n  font-size: 11px;\n}\n\n.sa-agent-dial-legend-dot {\n  width: 8px;\n  height: 8px;\n  border-radius: 50%;\n}\n\n.sa-agent-dial-legend-name {\n  opacity: 0.8;\n}\n\n.sa-agent-dial-legend-value {\n  opacity: 0.7;\n  font-variant-numeric: tabular-nums;\n}\n\n/* Effort slider ---------------------------------------------------------- */\n.sa-agent-dial-effort-block {\n  margin-top: 10px;\n  padding-top: 10px;\n  border-top: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-dial-effort-title {\n  margin-bottom: 8px;\n  font-size: 12px;\n  font-weight: bold;\n  text-align: center;\n}\n\n.sa-agent-dial-slider-track {\n  position: relative;\n  width: 100%;\n  height: 20px;\n  border-radius: 999px;\n  overflow: hidden;\n  background: rgba(128, 128, 128, 0.22);\n}\n\n/* The fill swallows the knob and runs 4px past its right edge:\n   4px inset + 12px thumb + 4px overhang, then the travel range. */\n.sa-agent-dial-slider-fill {\n  position: absolute;\n  top: 0;\n  bottom: 0;\n  left: 0;\n  z-index: 1;\n  width: calc(20px + (100% - 20px) * var(--sa-agent-slider-value, 0));\n  border-radius: 999px;\n  background: var(--sa-agent-slider-color, #12b886);\n  pointer-events: none;\n}\n\n/* Only the snap-to-stop animation, never the drag itself. */\n.sa-agent-dial-slider-track.is-snapping .sa-agent-dial-slider-fill {\n  transition: width 0.16s ease;\n}\n\n/* Light dots marking the four stops. */\n.sa-agent-dial-slider-markers {\n  position: absolute;\n  top: 0;\n  bottom: 0;\n  /* Aligned with the thumb centre travel: 4px inset + half thumb on each side. */\n  left: 10px;\n  right: 10px;\n  z-index: 2;\n  pointer-events: none;\n}\n\n.sa-agent-dial-marker {\n  position: absolute;\n  top: 50%;\n  width: 3px;\n  height: 3px;\n  border-radius: 50%;\n  background: rgba(255, 255, 255, 0.85);\n  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.08);\n  transform: translate(-50%, -50%);\n}\n\n.sa-agent-dial-slider {\n  -webkit-appearance: none;\n  appearance: none;\n  position: absolute;\n  top: 0;\n  /* Horizontal inset so the thumb never touches the rounded ends. Inset via\n     the box model because range inputs handle padding inconsistently. */\n  left: 4px;\n  z-index: 3;\n  box-sizing: border-box;\n  width: calc(100% - 8px);\n  height: 20px;\n  margin: 0;\n  padding: 0;\n  border: none;\n  border-radius: 999px;\n  background: transparent;\n  cursor: pointer;\n}\n\n.sa-agent-dial-slider:focus {\n  outline: none;\n}\n\n.sa-agent-dial-slider::-webkit-slider-runnable-track {\n  height: 20px;\n  border-radius: 999px;\n  background: transparent;\n}\n\n.sa-agent-dial-slider::-webkit-slider-thumb {\n  -webkit-appearance: none;\n  appearance: none;\n  width: 12px;\n  height: 12px;\n  margin-top: 4px;\n  border: none;\n  border-radius: 50%;\n  background: #ffffff;\n  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);\n  cursor: grab;\n  transition: box-shadow 0.2s ease;\n}\n\n.sa-agent-dial-slider::-moz-range-track {\n  height: 20px;\n  border-radius: 999px;\n  background: transparent;\n}\n\n.sa-agent-dial-slider::-moz-range-thumb {\n  width: 12px;\n  height: 12px;\n  border: none;\n  border-radius: 50%;\n  background: #ffffff;\n  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);\n  cursor: grab;\n}\n\n/* Maximum effort glows so the strongest setting is unmistakable. */\n.sa-agent-dial-slider[data-effort='max']::-webkit-slider-thumb {\n  box-shadow:\n    0 0 0 3px rgba(132, 94, 247, 0.28),\n    0 1px 2px rgba(0, 0, 0, 0.4);\n}\n\n.sa-agent-dial-slider[data-effort='max']::-moz-range-thumb {\n  box-shadow:\n    0 0 0 3px rgba(132, 94, 247, 0.28),\n    0 1px 2px rgba(0, 0, 0, 0.4);\n}\n\n.sa-agent-dial-slider:active::-webkit-slider-thumb {\n  cursor: grabbing;\n}\n\n.sa-agent-dial-ticks {\n  display: flex;\n  justify-content: space-between;\n  margin-top: 6px;\n  font-size: 10px;\n}\n\n.sa-agent-dial-tick {\n  opacity: 0.55;\n  transition: color 0.2s ease, opacity 0.2s ease;\n}\n\n.sa-agent-dial-tick-active {\n  color: var(--sa-agent-slider-color, #12b886);\n  font-weight: bold;\n  opacity: 1;\n}\n\n/* --- Settings sections -------------------------------------------------- */\n.sa-agent-settings-section {\n  display: flex;\n  flex-direction: column;\n  gap: 10px;\n  padding-top: 14px;\n  border-top: 1px solid var(--ui-black-transparent);\n}\n\n.sa-agent-settings-section:first-child {\n  padding-top: 0;\n  border-top: none;\n}\n\n.sa-agent-settings-section-title {\n  font-size: 12px;\n  font-weight: bold;\n  letter-spacing: 0.02em;\n  opacity: 0.9;\n}\n\n.sa-agent-settings-grid {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);\n  gap: 10px;\n}\n\n.addons-side-bar .sa-agent-settings-grid {\n  grid-template-columns: minmax(0, 1fr);\n}\n\n.sa-agent-settings-details {\n  box-sizing: border-box;\n  padding: 8px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 6px;\n}\n\n.sa-agent-settings-details-summary {\n  font-size: 12px;\n  font-weight: bold;\n  cursor: pointer;\n  user-select: none;\n}\n\n.sa-agent-settings-details .sa-agent-settings-hint {\n  margin-top: 6px;\n}\n\n.sa-agent-settings-details .sa-agent-settings-request-json {\n  max-height: 220px;\n  margin-top: 8px;\n}\n\n/* --- Current target chip ------------------------------------------------ */\n.sa-agent-target-chip {\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  max-width: 110px;\n  min-width: 0;\n  height: 20px;\n  padding: 0 6px;\n  border-radius: 999px;\n  color: var(--text-primary);\n  background: var(--ui-primary-transparent);\n  font-size: 10px;\n  line-height: 1;\n}\n\n.sa-agent-target-chip-dot {\n  width: 5px;\n  height: 5px;\n  flex-shrink: 0;\n  border-radius: 50%;\n  background: var(--looks-secondary, #4c97ff);\n}\n\n.sa-agent-target-chip-name {\n  min-width: 0;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  opacity: 0.85;\n}\n\n/* Pending change summary for non-code writes (costumes, sprites). */\n.sa-agent-tool-change {\n  padding: 6px 8px;\n  margin-bottom: 6px;\n  border-left: 3px solid var(--looks-secondary, #4c97ff);\n  border-radius: 4px;\n  background: rgba(128, 128, 128, 0.1);\n  font-size: 11px;\n  line-height: 1.5;\n  overflow-wrap: anywhere;\n}\n\n/* Compress action inside the context dial popover. */\n.sa-agent-dial-compress {\n  width: 100%;\n  margin-top: 8px;\n  padding: 6px 8px;\n  border: 1px solid var(--ui-black-transparent);\n  border-radius: 6px;\n  color: var(--text-primary);\n  background: transparent;\n  font-size: 11px;\n  cursor: pointer;\n}\n\n.sa-agent-dial-compress:hover:not(:disabled) {\n  background: var(--ui-primary-transparent);\n}\n\n.sa-agent-dial-compress:disabled {\n  opacity: 0.5;\n  cursor: default;\n}\n\n/* Checkbox + label row used by the settings panel. */\n.sa-agent-settings-checkbox-row {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  margin-bottom: 8px;\n  font-size: 12px;\n  cursor: pointer;\n}\n"],"sourceRoot":""}]);
 // Exports
 module.exports = ___CSS_LOADER_EXPORT___;
 
@@ -20998,32 +22281,6 @@ __webpack_require__.r(__webpack_exports__);
 /* harmony export */ });
 
     const original = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#855cd6\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n  <line x1=\"4\" y1=\"6\" x2=\"20\" y2=\"6\"></line>\n  <line x1=\"4\" y1=\"12\" x2=\"20\" y2=\"12\"></line>\n  <line x1=\"4\" y1=\"18\" x2=\"20\" y2=\"18\"></line>\n</svg>\n";
-
-    const getSRC = () => {
-        const recolored = typeof Recolor === 'object' ? (
-            original.replace(/#855cd6/gi, Recolor.primary)
-        ) : original;
-        return 'data:image/svg+xml;,' + encodeURIComponent(recolored);
-    };
-
-    /* harmony default export */ const __WEBPACK_DEFAULT_EXPORT__ = (getSRC);
-
-
-/***/ },
-
-/***/ "./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-more.svg"
-/*!**************************************************************************************!*\
-  !*** ./src/lib/tw-recolor/build.js!./src/addons/addons/astras-copilot/icon-more.svg ***!
-  \**************************************************************************************/
-(__unused_webpack_module, __webpack_exports__, __webpack_require__) {
-
-"use strict";
-__webpack_require__.r(__webpack_exports__);
-/* harmony export */ __webpack_require__.d(__webpack_exports__, {
-/* harmony export */   "default": () => (__WEBPACK_DEFAULT_EXPORT__)
-/* harmony export */ });
-
-    const original = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#855cd6\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n  <circle cx=\"12\" cy=\"12\" r=\"1.5\" fill=\"#855cd6\"></circle>\n  <circle cx=\"19\" cy=\"12\" r=\"1.5\" fill=\"#855cd6\"></circle>\n  <circle cx=\"5\" cy=\"12\" r=\"1.5\" fill=\"#855cd6\"></circle>\n</svg>\n";
 
     const getSRC = () => {
         const recolored = typeof Recolor === 'object' ? (

@@ -613,37 +613,18 @@ const log = __webpack_require__(/*! ../util/log */ "../scratch-vm/src/util/log.j
 const _require = __webpack_require__(/*! ./tw-extension-worker-context */ "../scratch-vm/src/extension-support/tw-extension-worker-context.js"),
   isWorker = _require.isWorker;
 const createTranslate = __webpack_require__(/*! ./tw-l10n */ "../scratch-vm/src/extension-support/tw-l10n.js");
+const loadScriptElement = __webpack_require__(/*! ./tw-load-script-element */ "../scratch-vm/src/extension-support/tw-load-script-element.js");
 const translate = createTranslate(null);
 const loadScripts = url => {
   if (isWorker) {
-    // In Worker, importScripts is synchronous and throws on error
     try {
       importScripts(url);
       return Promise.resolve();
     } catch (e) {
       return Promise.reject(new Error("Failed to load extension script: ".concat(e.message)));
     }
-  } else {
-    // In iframe, use dynamic script loading with timeout
-    return new Promise((resolve, reject) => {
-      const script = document.createElement('script');
-      const timeoutId = setTimeout(() => {
-        reject(new Error("Extension script loading timeout: ".concat(url)));
-      }, 10000); // 10 second timeout
-
-      script.onload = () => {
-        clearTimeout(timeoutId);
-        // Add a small delay to allow the script to execute and register
-        setTimeout(resolve, 100);
-      };
-      script.onerror = () => {
-        clearTimeout(timeoutId);
-        reject(new Error("Error in sandboxed script: ".concat(url, ". Check the console for more information.")));
-      };
-      script.src = url;
-      document.body.appendChild(script);
-    });
   }
+  return loadScriptElement(url);
 };
 class ExtensionWorker {
   constructor() {
@@ -1076,6 +1057,68 @@ const createTranslate = vm => {
   return translate;
 };
 module.exports = createTranslate;
+
+/***/ },
+
+/***/ "../scratch-vm/src/extension-support/tw-load-script-element.js"
+/*!*********************************************************************!*\
+  !*** ../scratch-vm/src/extension-support/tw-load-script-element.js ***!
+  \*********************************************************************/
+(module) {
+
+/**
+ * @param {string} url
+ * @returns {string}
+ */
+const urlForLogs = url => {
+  if (url.startsWith('data:')) {
+    return 'Custom extension';
+  }
+  return url;
+};
+
+/**
+ * Run a script by adding a <script> element to the document, with error handling.
+ * @param {string} url
+ * @returns {Promise<void>} Resolves or rejects when the script's synchronous execution finishes.
+ */
+const loadScriptElement = url => new Promise((resolve, reject) => {
+  const script = document.createElement('script');
+
+  // This will catch errors during synchronous JS execution, including syntax errors.
+  const handleWindowError = event => {
+    if (document.currentScript !== script) {
+      // Some other script is running, not us.
+      return;
+    }
+    if (event.error instanceof Error) {
+      reject(new Error("".concat(urlForLogs(url), " encountered runtime error: ").concat(event.error), {
+        cause: event.error
+      }));
+    } else {
+      // Browser hides details for cross-site scripts.
+      reject(new Error("".concat(urlForLogs(url), " encountered runtime error: ").concat(event.message)));
+    }
+  };
+  const removeWindowErrorHandler = () => {
+    window.removeEventListener('error', handleWindowError);
+  };
+  window.addEventListener('error', handleWindowError);
+  script.onload = () => {
+    // When this fires, synchronous execution is done.
+    removeWindowErrorHandler();
+    resolve();
+  };
+
+  // This will catch errors before the JS can be executed at all.
+  script.onerror = () => {
+    removeWindowErrorHandler();
+    reject(new Error("".concat(urlForLogs(url), " could not be loaded, usually due to a network error")));
+  };
+  script.src = url;
+  document.body.appendChild(script);
+});
+module.exports = loadScriptElement;
 
 /***/ },
 
@@ -1714,8 +1757,12 @@ class Color {
    * @return {RGBObject} rgb - {r: red [0,255], g: green [0,255], b: blue [0,255]}.
    */
   static hsvToRgb(hsv) {
-    let h = hsv.h % 360;
-    if (h < 0) h += 360;
+    let h = hsv.h;
+    // Equivalent to always doing h % 360, but floating point modulo is slow.
+    if (h < 0 || h >= 360) {
+      h %= 360;
+      if (h < 0) h += 360;
+    }
     const s = Math.max(0, Math.min(hsv.s, 1));
     const v = Math.max(0, Math.min(hsv.v, 1));
     const i = Math.floor(h / 60);
@@ -1784,7 +1831,9 @@ class Color {
     if (x !== v) {
       const f = r === x ? g - b : g === x ? b - r : r - g;
       const i = r === x ? 3 : g === x ? 5 : 1;
-      h = (i - f / (v - x)) * 60 % 360;
+      h = (i - f / (v - x)) * 60;
+      // Pure red reports as 360 from above. We want to treat that as 0.
+      if (h === 360) h = 0;
       s = (v - x) / v;
     }
     return {

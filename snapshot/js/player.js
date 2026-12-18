@@ -401,7 +401,7 @@ __webpack_require__.r(__webpack_exports__);
 /******/ 	// startup
 /******/ 	// Load entry module and return exports
 /******/ 	// This entry module depends on other loaded chunks and execution need to be delayed
-/******/ 	var __webpack_exports__ = __webpack_require__.O(undefined, ["vendors-node_modules_pnpm_css-loader_6_11_0_webpack_5_106_2_node_modules_css-loader_dist_runt-760044","vendors-node_modules_pnpm_microbit_microbit-universal-hex_0_2_2_tslib_2_8_1_node_modules_micr-52cddc","src_lib_brand_js-src_lib_themes_guiHelpers_js-src_lib_themes_themePersistance_js-src_playgrou-f11971","src_addons_settings-store-singleton_js","src_addons_entry_js-src_lib_app-state-hoc_jsx-src_lib_tw-state-manager-hoc_jsx-src_playground-3dd446","src_playground_render-interface_jsx"], () => (__webpack_require__("./src/playground/player.jsx")))
+/******/ 	var __webpack_exports__ = __webpack_require__.O(undefined, ["vendors-node_modules_pnpm_css-loader_6_11_0_webpack_5_106_2_node_modules_css-loader_dist_runt-760044","vendors-node_modules_pnpm_microbit_microbit-universal-hex_0_2_2_tslib_2_8_1_node_modules_micr-2bd841","src_lib_brand_js-src_lib_themes_guiHelpers_js-src_lib_themes_themePersistance_js-src_playgrou-f11971","src_addons_settings-store-singleton_js","src_addons_entry_js-src_lib_app-state-hoc_jsx-src_lib_tw-state-manager-hoc_jsx-src_playground-3dd446","src_playground_render-interface_jsx"], () => (__webpack_require__("./src/playground/player.jsx")))
 /******/ 	__webpack_exports__ = __webpack_require__.O(__webpack_exports__);
 /******/ 	GUI = __webpack_exports__;
 /******/ 	

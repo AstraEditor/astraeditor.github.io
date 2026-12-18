@@ -4863,6 +4863,26 @@ let instance = null;
 // 项目加载相关的 action 类型
 const PROJECT_LOAD_ACTIONS = ['scratch-gui/project-state/DONE_CREATING_NEW', 'scratch-gui/project-state/DONE_LOADING_VM_WITH_ID', 'scratch-gui/project-state/DONE_LOADING_VM_WITHOUT_ID', 'scratch-gui/project-state/DONE_REMIXING', 'scratch-gui/project-state/START_CREATING_NEW', 'scratch-gui/project-state/START_LOADING_VM_FILE_UPLOAD'];
 
+// 代码工作区对应的 tab 索引（0 = 积木编辑工作区）
+const CODE_WORKSPACE_TAB_INDEX = 0;
+
+// 切换工作区 tab 的 action 类型
+const ACTIVATE_TAB_ACTION = 'scratch-gui/navigation/ACTIVATE_TAB';
+
+// 当前是否处于代码工作区（只有在这里才允许展开侧边栏）
+const isCodeWorkspaceActive = () => {
+  let state;
+  try {
+    state = _redux_js__WEBPACK_IMPORTED_MODULE_0__["default"].state;
+  } catch (e) {
+    // redux store 尚未初始化时保持默认行为
+    return true;
+  }
+  const editorTab = state && state.scratchGui && state.scratchGui.editorTab;
+  if (!editorTab) return true;
+  return editorTab.activeTabIndex === CODE_WORKSPACE_TAB_INDEX;
+};
+
 // 插件注册表：pluginName -> { content, callbacks }
 const pluginRegistry = new Map();
 
@@ -4906,15 +4926,18 @@ class SideBar {
 
   /**
    * 切换到指定插件
+   * @returns {boolean} 是否切换成功（非代码工作区时不允许展开，返回 false）
    */
   static switchTo(pluginName) {
+    // 只有代码工作区才允许显示插件面板
+    if (!isCodeWorkspaceActive()) return false;
     if (!instance) {
       instance = new SideBarInternal();
     }
     const plugin = pluginRegistry.get(pluginName);
     if (!plugin) {
       console.warn("SideBar: Plugin \"".concat(pluginName, "\" not registered"));
-      return;
+      return false;
     }
 
     // 如果当前有活动插件，先停用它
@@ -4934,6 +4957,7 @@ class SideBar {
     if (plugin.callbacks.onActivate) {
       plugin.callbacks.onActivate();
     }
+    return true;
   }
 
   /**
@@ -4957,6 +4981,8 @@ class SideBar {
    * 打开侧边栏（保持当前内容）
    */
   static open() {
+    // 只有代码工作区才允许展开
+    if (!isCodeWorkspaceActive()) return;
     if (!instance) {
       instance = new SideBarInternal();
     }
@@ -5116,18 +5142,21 @@ class SideBarInternal {
     this._boundHandleProjectLoad = e => {
       const action = e.detail.action;
       if (PROJECT_LOAD_ACTIONS.includes(action.type) && this.isOpen()) {
-        // 调用当前活动插件的 onDeactivate 回调
-        if (activePlugin) {
-          const plugin = pluginRegistry.get(activePlugin);
-          if (plugin && plugin.callbacks.onDeactivate) {
-            plugin.callbacks.onDeactivate();
-          }
-          activePlugin = null;
-        }
+        this._deactivateActivePlugin();
         this.close();
       }
     };
     _redux_js__WEBPACK_IMPORTED_MODULE_0__["default"].addEventListener('statechanged', this._boundHandleProjectLoad);
+
+    // 仅允许在代码工作区展开侧边栏：切到其它工作区 tab 时自动收起并停用当前插件
+    this._boundHandleTabChange = e => {
+      const action = e.detail.action;
+      if (action.type === ACTIVATE_TAB_ACTION && !isCodeWorkspaceActive() && this.isOpen()) {
+        this._deactivateActivePlugin();
+        this.close();
+      }
+    };
+    _redux_js__WEBPACK_IMPORTED_MODULE_0__["default"].addEventListener('statechanged', this._boundHandleTabChange);
 
     // 全局角落检测
     this._boundGlobalMouseMove = e => {
@@ -5160,6 +5189,18 @@ class SideBarInternal {
     document.addEventListener('mousemove', this._boundGlobalMouseMove);
     document.addEventListener('mousedown', this._boundGlobalMouseDown);
     document.addEventListener('mouseup', this._boundGlobalMouseUp);
+  }
+
+  /**
+   * 停用当前活动插件并清除活动标记
+   */
+  _deactivateActivePlugin() {
+    if (!activePlugin) return;
+    const plugin = pluginRegistry.get(activePlugin);
+    if (plugin && plugin.callbacks.onDeactivate) {
+      plugin.callbacks.onDeactivate();
+    }
+    activePlugin = null;
   }
 
   /**
@@ -5315,6 +5356,10 @@ class SideBarInternal {
       _redux_js__WEBPACK_IMPORTED_MODULE_0__["default"].removeEventListener('statechanged', this._boundHandleProjectLoad);
       this._boundHandleProjectLoad = null;
     }
+    if (this._boundHandleTabChange) {
+      _redux_js__WEBPACK_IMPORTED_MODULE_0__["default"].removeEventListener('statechanged', this._boundHandleTabChange);
+      this._boundHandleTabChange = null;
+    }
     if (this.element && this.element.parentNode) {
       this.element.parentNode.removeChild(this.element);
     }
@@ -5351,6 +5396,8 @@ class SideBarInternal {
     }
   }
   open() {
+    // 仅允许在代码工作区展开
+    if (!isCodeWorkspaceActive()) return;
     if (!document.contains(this.element)) {
       const tabList = getTabList();
       if (tabList && tabList.parentNode) {

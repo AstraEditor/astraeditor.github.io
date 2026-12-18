@@ -249,7 +249,7 @@ const Description = _ref => {
   let instructions = _ref.instructions,
     credits = _ref.credits,
     projectId = _ref.projectId;
-  return instructions !== 'unshared' && credits !== 'unshared' && /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0__.createElement("div", {
+  return /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0__.createElement("div", {
     className: _description_css__WEBPACK_IMPORTED_MODULE_3__["default"].description
   }, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0__.createElement("div", {
     className: _description_css__WEBPACK_IMPORTED_MODULE_3__["default"].projectLink
@@ -1462,34 +1462,7 @@ class Interface extends react__WEBPACK_IMPORTED_MODULE_2__.Component {
       isRtl: isRtl
     }), /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_2__.createElement("div", {
       className: _interface_css__WEBPACK_IMPORTED_MODULE_29__["default"].section
-    }, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_2__.createElement(_components_tw_project_input_project_input_jsx__WEBPACK_IMPORTED_MODULE_17__["default"], null)),
-    // eslint-disable-next-line max-len
-    (description.instructions === 'unshared' || description.credits === 'unshared') && /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_2__.createElement("div", {
-      className: classnames__WEBPACK_IMPORTED_MODULE_0___default()(_interface_css__WEBPACK_IMPORTED_MODULE_29__["default"].infobox, _interface_css__WEBPACK_IMPORTED_MODULE_29__["default"].unsharedUpdate)
-    }, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_2__.createElement("p", null, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_2__.createElement(react_intl__WEBPACK_IMPORTED_MODULE_5__.FormattedMessage, {
-      defaultMessage: "Unshared projects are no longer visible.",
-      id: "tw.unshared2.1"
-    })), /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_2__.createElement("p", null, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_2__.createElement(react_intl__WEBPACK_IMPORTED_MODULE_5__.FormattedMessage, {
-      defaultMessage: "For more information, visit: {link}",
-      id: "tw.unshared.2",
-      values: {
-        link: /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_2__.createElement("a", {
-          href: "https://docs.turbowarp.org/unshared-projects",
-          target: "_blank",
-          rel: "noopener noreferrer"
-        }, 'https://docs.turbowarp.org/unshared-projects')
-      }
-    })), /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_2__.createElement("p", null, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_2__.createElement(react_intl__WEBPACK_IMPORTED_MODULE_5__.FormattedMessage
-    // eslint-disable-next-line max-len
-    , {
-      defaultMessage: "If the project was shared recently, this message may appear incorrectly for a few minutes.",
-      id: "tw.unshared.cache"
-    })), /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_2__.createElement("p", null, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_2__.createElement(react_intl__WEBPACK_IMPORTED_MODULE_5__.FormattedMessage
-    // eslint-disable-next-line max-len
-    , {
-      defaultMessage: "If this project is actually shared, please report a bug.",
-      id: "tw.unshared.bug"
-    }))), hasCloudVariables && projectId !== '0' && /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_2__.createElement("div", {
+    }, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_2__.createElement(_components_tw_project_input_project_input_jsx__WEBPACK_IMPORTED_MODULE_17__["default"], null)), hasCloudVariables && projectId !== '0' && /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_2__.createElement("div", {
       className: _interface_css__WEBPACK_IMPORTED_MODULE_29__["default"].section
     }, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_2__.createElement(_containers_tw_cloud_variable_badge_jsx__WEBPACK_IMPORTED_MODULE_21__["default"], null)), description.instructions || description.credits ? /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_2__.createElement("div", {
       className: _interface_css__WEBPACK_IMPORTED_MODULE_29__["default"].section
@@ -2255,30 +2228,7 @@ a {
 .interface_footer-section_FdP5t > * {
   margin-bottom: 10px;
 }
-
-.interface_infobox_AbZXo {
-  line-height: 1.5em;
-  padding: 0.5rem;
-  margin: 5px 0 8px 0;
-  border-radius: 0.5rem;
-  border: 1px solid #b9d6ff;
-  background-color: #dbebff;
-}
-
-.interface_infobox_AbZXo p {
-  margin: 4px 0;
-}
-
-.interface_infobox_AbZXo a {
-  font-weight: bold;
-  text-decoration: none;
-}
-
-.interface_unshared-update_wZeR8 {
-  border-color: #ff52526e;
-  background-color: #ff525240;
-}
-`, "",{"version":3,"sources":["webpack://./src/playground/interface.css"],"names":[],"mappings":"AAAA,+CAA+C;;AAE/C,8FAA8F;;AAE9F;;;;;;EAME,SAAS;EACT,UAAU;EACV,SAAS;AACX;;AAEA;;;;;EAKE,iBAAiB;EACjB,kBAAkB;AACpB;;AAEA;EACE,mBAAmB;AACrB;;AAEA;EACE,iBAAiB;AACnB;;AAEA;EACE,iBAAiB;AACnB;;AAEA;EACE,eAAe;AACjB;;AAEA;EACE,wBAAwB;EACxB,eAAe;EACf,0BAA0B;AAC5B;;AAEA;EACE,kBAAkB;EAClB,MAAM;EACN,OAAO;EACP,WAAW;EACX,wCAAwC;AAC1C;;AAEA;EACE,YAAY;AACd;;AAEA;EACE,YAAY;AACd;;AAEA;EACE,YAAY;AACd;;AAEA;EACE,kBAAkB;AACpB;;AAEA;EACE,mBAAmB;AACrB;;AAEA;EACE,eAAe;EACf,gBAAgB;EAChB,iDAAiD;AACnD;;AAEA;EACE,iBAAiB;EACjB,qBAAqB;AACvB;;AAEA;EACE,gBAAgB;EAChB,YAAY;AACd;;AAEA;EACE,kBAAkB;EAClB,oBAAoB;AACtB;;AAEA;EACE,aAAa;EACb,uBAAuB;EACvB,qBAAqB;EACrB,eAAe;AACjB;;AAEA;EACE,aAAa;EACb,sBAAsB;EACtB,YAAY;EACZ,mBAAmB;AACrB;;AAEA;EACE,mBAAmB;AACrB;;AAEA;EACE,kBAAkB;EAClB,eAAe;EACf,mBAAmB;EACnB,qBAAqB;EACrB,yBAAyB;EACzB,yBAAyB;AAC3B;;AAEA;EACE,aAAa;AACf;;AAEA;EACE,iBAAiB;EACjB,qBAAqB;AACvB;;AAEA;EACE,uBAAuB;EACvB,2BAA2B;AAC7B","sourcesContent":["/* overridden by src/lib/themes/guiHelpers.js */\n\n/* Base styles used by Scratch https://github.com/LLK/scratch-www/blob/develop/src/main.scss */\n\nh1,\nh2,\nh3,\nh4,\nh5,\np {\n  margin: 0;\n  padding: 0;\n  border: 0;\n}\n\nh1,\nh2,\nh3,\nh4,\nh5 {\n  font-weight: bold;\n  line-height: 1.7em;\n}\n\nh1 {\n  font-weight: 2.5rem;\n}\n\nh2 {\n  font-weight: 2rem;\n}\n\nh3 {\n  font-size: 1.4rem;\n}\n\nh4 {\n  font-size: 1rem;\n}\n\na {\n  color: var(--link-color);\n  cursor: pointer;\n  text-decoration: underline;\n}\n\n.container {\n  position: absolute;\n  top: 0;\n  left: 0;\n  width: 100%;\n  background-color: var(--page-background);\n}\n\n.editor {\n  height: 100%;\n}\n\n.editor .center {\n  height: 100%;\n}\n\n.player-only .center {\n  margin: auto;\n}\n\n.menu {\n  margin-bottom: 8px;\n}\n\n.section {\n  margin: 8px 0 8px 0;\n}\n\n.footer {\n  padding: 10px 0;\n  margin-top: 10px;\n  border-top: 2px solid var(--ui-black-transparent);\n}\n\n.footer a {\n  font-weight: bold;\n  text-decoration: none;\n}\n\n.footer-content {\n  max-width: 600px;\n  margin: auto;\n}\n\n.footer-text {\n  text-align: center;\n  margin: 5px 0 10px 0;\n}\n\n.footer-columns {\n  display: flex;\n  justify-content: center;\n  justify-items: center;\n  flex-wrap: wrap;\n}\n\n.footer-section {\n  display: flex;\n  flex-direction: column;\n  width: 200px;\n  margin-bottom: 10px;\n}\n\n.footer-section > * {\n  margin-bottom: 10px;\n}\n\n.infobox {\n  line-height: 1.5em;\n  padding: 0.5rem;\n  margin: 5px 0 8px 0;\n  border-radius: 0.5rem;\n  border: 1px solid #b9d6ff;\n  background-color: #dbebff;\n}\n\n.infobox p {\n  margin: 4px 0;\n}\n\n.infobox a {\n  font-weight: bold;\n  text-decoration: none;\n}\n\n.unshared-update {\n  border-color: #ff52526e;\n  background-color: #ff525240;\n}\n"],"sourceRoot":""}]);
+`, "",{"version":3,"sources":["webpack://./src/playground/interface.css"],"names":[],"mappings":"AAAA,+CAA+C;;AAE/C,8FAA8F;;AAE9F;;;;;;EAME,SAAS;EACT,UAAU;EACV,SAAS;AACX;;AAEA;;;;;EAKE,iBAAiB;EACjB,kBAAkB;AACpB;;AAEA;EACE,mBAAmB;AACrB;;AAEA;EACE,iBAAiB;AACnB;;AAEA;EACE,iBAAiB;AACnB;;AAEA;EACE,eAAe;AACjB;;AAEA;EACE,wBAAwB;EACxB,eAAe;EACf,0BAA0B;AAC5B;;AAEA;EACE,kBAAkB;EAClB,MAAM;EACN,OAAO;EACP,WAAW;EACX,wCAAwC;AAC1C;;AAEA;EACE,YAAY;AACd;;AAEA;EACE,YAAY;AACd;;AAEA;EACE,YAAY;AACd;;AAEA;EACE,kBAAkB;AACpB;;AAEA;EACE,mBAAmB;AACrB;;AAEA;EACE,eAAe;EACf,gBAAgB;EAChB,iDAAiD;AACnD;;AAEA;EACE,iBAAiB;EACjB,qBAAqB;AACvB;;AAEA;EACE,gBAAgB;EAChB,YAAY;AACd;;AAEA;EACE,kBAAkB;EAClB,oBAAoB;AACtB;;AAEA;EACE,aAAa;EACb,uBAAuB;EACvB,qBAAqB;EACrB,eAAe;AACjB;;AAEA;EACE,aAAa;EACb,sBAAsB;EACtB,YAAY;EACZ,mBAAmB;AACrB;;AAEA;EACE,mBAAmB;AACrB","sourcesContent":["/* overridden by src/lib/themes/guiHelpers.js */\n\n/* Base styles used by Scratch https://github.com/LLK/scratch-www/blob/develop/src/main.scss */\n\nh1,\nh2,\nh3,\nh4,\nh5,\np {\n  margin: 0;\n  padding: 0;\n  border: 0;\n}\n\nh1,\nh2,\nh3,\nh4,\nh5 {\n  font-weight: bold;\n  line-height: 1.7em;\n}\n\nh1 {\n  font-weight: 2.5rem;\n}\n\nh2 {\n  font-weight: 2rem;\n}\n\nh3 {\n  font-size: 1.4rem;\n}\n\nh4 {\n  font-size: 1rem;\n}\n\na {\n  color: var(--link-color);\n  cursor: pointer;\n  text-decoration: underline;\n}\n\n.container {\n  position: absolute;\n  top: 0;\n  left: 0;\n  width: 100%;\n  background-color: var(--page-background);\n}\n\n.editor {\n  height: 100%;\n}\n\n.editor .center {\n  height: 100%;\n}\n\n.player-only .center {\n  margin: auto;\n}\n\n.menu {\n  margin-bottom: 8px;\n}\n\n.section {\n  margin: 8px 0 8px 0;\n}\n\n.footer {\n  padding: 10px 0;\n  margin-top: 10px;\n  border-top: 2px solid var(--ui-black-transparent);\n}\n\n.footer a {\n  font-weight: bold;\n  text-decoration: none;\n}\n\n.footer-content {\n  max-width: 600px;\n  margin: auto;\n}\n\n.footer-text {\n  text-align: center;\n  margin: 5px 0 10px 0;\n}\n\n.footer-columns {\n  display: flex;\n  justify-content: center;\n  justify-items: center;\n  flex-wrap: wrap;\n}\n\n.footer-section {\n  display: flex;\n  flex-direction: column;\n  width: 200px;\n  margin-bottom: 10px;\n}\n\n.footer-section > * {\n  margin-bottom: 10px;\n}\n"],"sourceRoot":""}]);
 // Exports
 ___CSS_LOADER_EXPORT___.locals = {
 	"container": `interface_container_uYA1D`,
@@ -2296,10 +2246,7 @@ ___CSS_LOADER_EXPORT___.locals = {
 	"footer-columns": `interface_footer-columns_tcZeb`,
 	"footerColumns": `interface_footer-columns_tcZeb`,
 	"footer-section": `interface_footer-section_FdP5t`,
-	"footerSection": `interface_footer-section_FdP5t`,
-	"infobox": `interface_infobox_AbZXo`,
-	"unshared-update": `interface_unshared-update_wZeR8`,
-	"unsharedUpdate": `interface_unshared-update_wZeR8`
+	"footerSection": `interface_footer-section_FdP5t`
 };
 /* harmony default export */ const __WEBPACK_DEFAULT_EXPORT__ = (___CSS_LOADER_EXPORT___);
 

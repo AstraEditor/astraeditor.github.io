@@ -154,6 +154,20 @@ class LogView {
     this.innerElement.addEventListener('wheel', this._handleWheel.bind(this), {
       passive: true
     });
+
+    // Add ResizeObserver to update height when debugger is resized
+    if (window.ResizeObserver) {
+      this.resizeObserver = new ResizeObserver(() => {
+        if (this.visible) {
+          const newHeight = this.innerElement.offsetHeight;
+          if (newHeight !== this.height) {
+            this.height = newHeight;
+            this.queueUpdateContent();
+          }
+        }
+      });
+      this.resizeObserver.observe(this.innerElement);
+    }
     this.endElement = document.createElement('div');
     this.endElement.className = 'sa-debugger-log-end';
     this.endElement.dataset.index = '-1';
@@ -461,7 +475,8 @@ async function createLogsTab(_ref) {
   const areLogsEqual = (a, b) => a.text === b.text && a.type === b.type && a.internal === b.internal && a.blockId === b.blockId && a.targetId === b.targetId;
   const addLog = (text, thread, type) => {
     const log = {
-      text,
+      text: Object.is(text, -0) ? '-0' : text,
+      // Preserve -0 in stringification
       type,
       count: 1,
       preview: true
@@ -529,7 +544,13 @@ __webpack_require__.r(__webpack_exports__);
 /* harmony import */ var _module_js__WEBPACK_IMPORTED_MODULE_0__ = __webpack_require__(/*! ./module.js */ "./src/addons/addons/debugger/module.js");
 /* harmony import */ var _libraries_thirdparty_cs_chart_min_js__WEBPACK_IMPORTED_MODULE_1__ = __webpack_require__(/*! ../../libraries/thirdparty/cs/chart.min.js */ "./src/addons/libraries/thirdparty/cs/chart.min.js");
 /* harmony import */ var _libraries_thirdparty_cs_chart_min_js__WEBPACK_IMPORTED_MODULE_1___default = /*#__PURE__*/__webpack_require__.n(_libraries_thirdparty_cs_chart_min_js__WEBPACK_IMPORTED_MODULE_1__);
+function ownKeys(e, r) { var t = Object.keys(e); if (Object.getOwnPropertySymbols) { var o = Object.getOwnPropertySymbols(e); r && (o = o.filter(function (r) { return Object.getOwnPropertyDescriptor(e, r).enumerable; })), t.push.apply(t, o); } return t; }
+function _objectSpread(e) { for (var r = 1; r < arguments.length; r++) { var t = null != arguments[r] ? arguments[r] : {}; r % 2 ? ownKeys(Object(t), !0).forEach(function (r) { _defineProperty(e, r, t[r]); }) : Object.getOwnPropertyDescriptors ? Object.defineProperties(e, Object.getOwnPropertyDescriptors(t)) : ownKeys(Object(t)).forEach(function (r) { Object.defineProperty(e, r, Object.getOwnPropertyDescriptor(t, r)); }); } return e; }
+function _defineProperty(e, r, t) { return (r = _toPropertyKey(r)) in e ? Object.defineProperty(e, r, { value: t, enumerable: !0, configurable: !0, writable: !0 }) : e[r] = t, e; }
+function _toPropertyKey(t) { var i = _toPrimitive(t, "string"); return "symbol" == typeof i ? i : i + ""; }
+function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = t[Symbol.toPrimitive]; if (void 0 !== e) { var i = e.call(t, r || "default"); if ("object" != typeof i) return i; throw new TypeError("@@toPrimitive must return a primitive value."); } return ("string" === r ? String : Number)(t); }
 
+// TW: import chartjs as module
 
 async function createPerformanceTab(_ref) {
   let debug = _ref.debug,
@@ -538,10 +559,35 @@ async function createPerformanceTab(_ref) {
     msg = _ref.msg;
   const vm = addon.tab.traps.vm;
 
+  // TW: chartjs is now imported as module
+  /*
+  await addon.tab.loadScript("/libraries/thirdparty/cs/chart.min.js");
+  */
+
   // In optimized graphs everything still looks good
   const fancyGraphs = addon.settings.get('fancy_graphs');
   const lineWidth = fancyGraphs ? 1 : 2;
-  const lineColor = fancyGraphs ? 'hsla(163, 85%, 40%, 0.5)' : 'hsla(163, 85%, 40%, 1)';
+  const lineColor = fancyGraphs ? 'hsla(178, 65%, 45%, 0.5)' : 'hsla(178, 65%, 45%, 1)';
+  const getThemeColors = () => {
+    const rootStyle = getComputedStyle(document.documentElement);
+    return {
+      textColor: rootStyle.getPropertyValue('--ui-modal-foreground').trim() || '#575e75',
+      gridColor: rootStyle.getPropertyValue('--ui-black-transparent').trim() || 'rgba(0, 0, 0, 0.1)'
+    };
+  };
+  const _getThemeColors = getThemeColors(),
+    textColor = _getThemeColors.textColor,
+    gridColor = _getThemeColors.gridColor;
+  const scaleColorOptions = {
+    ticks: {
+      color: textColor
+    },
+    grid: {
+      borderColor: textColor,
+      tickColor: textColor,
+      color: gridColor
+    }
+  };
   const tab = debug.createHeaderTab({
     text: msg('tab-performance'),
     icon: addon.self.getResource('/icons/performance.svg') /* rewritten by pull.js */
@@ -564,7 +610,8 @@ async function createPerformanceTab(_ref) {
   };
   const now = () => performance.now();
 
-  // We'll guess that requestAnimationFrame is probably 60, but even if it's not, it's not a big deal.
+  // TW: If FPS=0, that means we use rAF. We'll guess that requestAnimationFrame runs at 60Hz as it does in most places.
+  // TW: but, we changed max to suggestedMax later on, so if we're wrong, that's OK
   const getMaxFps = () => vm.runtime.frameLoop.framerate === 0 ? 60 : vm.runtime.frameLoop.framerate;
   const NUMBER_OF_POINTS = 20;
   // An array like [9, 8, 7, 6, 5, 4, 3, 2, 1, 0]
@@ -587,10 +634,12 @@ async function createPerformanceTab(_ref) {
     options: {
       animation: fancyGraphs,
       scales: {
-        y: {
+        x: _objectSpread({}, scaleColorOptions),
+        y: _objectSpread({
+          // TW: this is a suggested max due to FPS=0 using rAF case
           suggestedMax: getMaxFps(),
           min: 0
-        }
+        }, scaleColorOptions)
       },
       plugins: {
         legend: {
@@ -624,10 +673,12 @@ async function createPerformanceTab(_ref) {
     options: {
       animation: fancyGraphs,
       scales: {
-        y: {
+        x: _objectSpread({}, scaleColorOptions),
+        y: _objectSpread({
+          // TW: this is a suggested max due to FPS=0 using rAF case
           suggestedMax: 300,
           min: 0
-        }
+        }, scaleColorOptions)
       },
       plugins: {
         legend: {
@@ -666,6 +717,7 @@ async function createPerformanceTab(_ref) {
       fpsData.shift();
       fpsData.push(Math.min(renderTimes.length, maxFps));
       // Incase we switch between 30FPS and 60FPS, update the max height of the chart.
+      // TW: this is a suggested max due to FPS=0 using rAF case
       fpsChart.options.scales.y.suggestedMax = maxFps;
       const clonesData = performanceClonesChart.data.datasets[0].data;
       clonesData.shift();
@@ -680,6 +732,25 @@ async function createPerformanceTab(_ref) {
   content.appendChild(fpsElements.canvas);
   content.appendChild(clonesElements.title);
   content.appendChild(clonesElements.canvas);
+  const updateChartTheme = () => {
+    const themeColors = getThemeColors();
+    for (const chart of [fpsChart, performanceClonesChart]) {
+      for (const scale of Object.values(chart.options.scales)) {
+        scale.ticks.color = themeColors.textColor;
+        scale.grid.borderColor = themeColors.textColor;
+        scale.grid.tickColor = themeColors.textColor;
+        scale.grid.color = themeColors.gridColor;
+      }
+      chart.update();
+    }
+  };
+  addon.tab.redux.addEventListener('statechanged', _ref3 => {
+    let detail = _ref3.detail;
+    if (detail.action.type === 'scratch-gui/theme/SET_THEME') {
+      // Wait for the new theme's CSS variables to be applied.
+      requestAnimationFrame(updateChartTheme);
+    }
+  });
   let pauseTime = 0;
   (0,_module_js__WEBPACK_IMPORTED_MODULE_0__.onPauseChanged)(paused => {
     if (paused) {
@@ -695,6 +766,8 @@ async function createPerformanceTab(_ref) {
   let isVisible = false;
   const show = () => {
     isVisible = true;
+    updateChartTheme();
+    window.dispatchEvent(new CustomEvent('saDebuggerPerformanceTabShown'));
   };
   const hide = () => {
     isVisible = false;
@@ -2372,12 +2445,12 @@ const removeAllChildren = element => {
     mouseOffsetY = e.clientY - interfaceContainer.offsetTop;
     lastX = e.clientX;
     lastY = e.clientY;
-    document.addEventListener('mouseup', handleStopDrag);
-    document.addEventListener('mousemove', handleDragInterface);
+    document.addEventListener('pointerup', handleStopDrag);
+    document.addEventListener('pointermove', handleDragInterface);
   };
   const handleStopDrag = () => {
-    document.removeEventListener('mouseup', handleStopDrag);
-    document.removeEventListener('mousemove', handleDragInterface);
+    document.removeEventListener('pointerup', handleStopDrag);
+    document.removeEventListener('pointermove', handleDragInterface);
   };
   const moveInterface = (x, y) => {
     lastX = x;
@@ -2399,7 +2472,8 @@ const removeAllChildren = element => {
       moveInterface(lastX, lastY);
     }
   });
-  interfaceHeader.addEventListener('mousedown', handleStartDrag);
+  interfaceHeader.addEventListener('pointerdown', handleStartDrag);
+  interfaceHeader.addEventListener('touchmove', e => e.preventDefault());
   interfaceHeader.append(tabListElement, buttonContainerElement);
   interfaceContainer.append(interfaceHeader, compilerWarning, tabContentContainer, interfaceFooter);
   document.body.append(interfaceContainer);
@@ -2542,7 +2616,7 @@ const removeAllChildren = element => {
     }
   };
   const goToBlock = blockId => {
-    const workspace = Blockly.getMainWorkspace();
+    const workspace = addon.tab.traps.getWorkspace();
     const block = workspace.getBlockById(blockId);
     if (!block) return;
 
