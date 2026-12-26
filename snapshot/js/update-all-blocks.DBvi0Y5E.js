@@ -1,0 +1,1 @@
+function e(e,t,n){let r=n.Events.isEnabled();if(n.Events.disable(),t){e.editingTarget&&e.emitWorkspaceUpdate();let n=t.getFlyout();if(n){let e=n.getWorkspace();window.Blockly.Xml.clearWorkspaceAndLoadFromXml(window.Blockly.Xml.workspaceToDom(e),e),t.getToolbox().refreshSelection(),t.toolboxRefreshEnabled_=!0}}r&&n.Events.enable()}export{e as t};

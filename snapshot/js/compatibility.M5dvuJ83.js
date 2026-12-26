@@ -1,0 +1,1 @@
+var e=!1,t={paintSkew:null,paintSnap:null};function n(n,r){if(e)return;e=!0;let i=r.prototype.onMouseDrag;r.prototype.onMouseDrag=function(e){if(!this.active)return;let n=()=>{t.paintSnap?t.paintSnap.call(this,e):i.call(this,e)};t.paintSkew?t.paintSkew.call(this,e,n):n()}}export{n,t};

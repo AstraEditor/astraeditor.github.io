@@ -1,0 +1,1 @@
+var e={"remove-feedback.css":`a[class^=menu-bar_feedback-link_]{display:none}`};export{e as resources};

@@ -1,0 +1,1 @@
+var e={"userscript.js":async function({addon:e,console:t}){let n=await e.tab.traps.getBlockly(),r=n.BlockSvg.prototype.bumpNeighbours_;n.BlockSvg.prototype.bumpNeighbours_=function(){e.self.disabled&&r.call(this)}}};export{e as resources};

@@ -1,0 +1,1 @@
+var e={"userscript.js":async function({addon:e,msg:t,console:n}){let r=await e.tab.traps.getBlockly(),i=r.Variables.createVariable;r.Variables.createVariable=function(t,n,r){if(!e.self.disabled){let e=n;n=n=>{if(n){let e=t.isFlyout?t:t.getFlyout();e.setCheckboxState&&e.setCheckboxState(n,!1)}e&&e(n)}}return i.call(this,t,n,r)}}};export{e as resources};

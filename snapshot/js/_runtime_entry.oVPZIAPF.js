@@ -1,0 +1,15 @@
+var e={"userscript.js":async function({addon:e,console:t,msg:n,safeMsg:r}){let i=await e.tab.traps.getBlockly(),a=e.tab.traps.vm,o=!1,s=e=>{let t=e.findIndex(e=>e.getAttribute(`callbackkey`)===`CREATE_LIST`||e.getAttribute(`type`)===`data_addtolist`);return{variables:e.slice(0,t),lists:e.slice(t,e.length)}},c=(e,t)=>{let{variables:r,lists:i}=s(t),a=e=>{let t=document.createElement(`label`);return t.setAttribute(`text`,n(e)),t},o=e=>{if(e.length>0){for(var t=0;t<e.length-1;t++)e[t].setAttribute(`gap`,8);e[t].setAttribute(`gap`,24)}},c=t=>{let n=[],r=[],i=[],s=[];for(let a of t)if(a.hasAttribute(`id`)){let t=a.getAttribute(`id`),n=e.getVariableById(t);!n||!n.isLocal?r.push(a):i.push(a)}else r.length||i.length?s.push(a):n.push(a);let c=n;return r.length&&(c.push(a(`for-all-sprites`)),o(r),c.push(...r)),i.length&&(c.push(a(`for-this-sprite-only`)),o(i),c.push(...i)),c.concat(s)};return c(r).concat(c(i))},l=e=>{let{variables:t,lists:n}=s(e),r=e=>{let t=[],n=[];for(let r of e)r.hasAttribute(`id`)||r.tagName===`BUTTON`?t.push(r):n.push(r);return n.length&&n[n.length-1].setAttribute(`gap`,24),n.concat(t)};return r(t).concat(r(n))},u=i.DataCategory,d,f,p=t=>{let n=u(t);if(!e.self.disabled&&e.settings.get(`moveReportersDown`)&&(n=l(n)),!e.self.disabled&&e.settings.get(`separateLocalVariables`)&&(n=c(t,n)),e.self.disabled||!o)return n;let{variables:r,lists:i}=s(n);return d=r,f=i,d},m=()=>f,h=i.Flyout.prototype.show;i.Flyout.prototype.show=function(e){return this.workspace_.registerToolboxCategoryCallback(`VARIABLE`,p),this.workspace_.registerToolboxCategoryCallback(`LIST`,m),h.call(this,e)};let g=a.runtime.getBlocksXML;a.runtime.getBlocksXML=function(t){let n=g.call(this,t);return o=e.settings.get(`separateListCategory`),!e.self.disabled&&o&&(n.push({id:`data`,xml:`
+        <category
+          name="%{BKY_CATEGORY_VARIABLES}"
+          id="variables"
+          colour="${i.Colours.data.primary}"
+          secondaryColour="${i.Colours.data.tertiary}"
+          custom="VARIABLE">
+        </category>
+        <category
+          name="${r(`list-category`)}"
+          id="lists"
+          colour="${i.Colours.data_lists.primary}"
+          secondaryColour="${i.Colours.data_lists.tertiary}"
+          custom="LIST">
+        </category>`}),n.map=e=>Array.prototype.map.call(n,t=>t.id===`data`?t:e(t))),n},a.editingTarget&&a.emitWorkspaceUpdate(),e.settings.addEventListener(`change`,t=>{if(e.settings.get(`separateListCategory`)!==o)a.editingTarget&&a.emitWorkspaceUpdate();else{let e=Blockly.getMainWorkspace();e&&e.refreshToolboxSelection_()}});let _=()=>{if(e.settings.get(`separateListCategory`)&&a.editingTarget&&a.emitWorkspaceUpdate(),e.settings.get(`separateLocalVariables`)||e.settings.get(`moveReportersDown`)){let e=Blockly.getMainWorkspace();e&&e.refreshToolboxSelection_()}};e.self.addEventListener(`disabled`,()=>{_()}),e.self.addEventListener(`reenabled`,()=>{_()})}};export{e as resources};

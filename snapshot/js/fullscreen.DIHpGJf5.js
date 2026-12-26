@@ -1,0 +1,1 @@
+import{M as e,R as t,t as n}from"./app-target.zCsbEl2J.js";import{t as r}from"./render-interface.BxfPq-BG.js";t();var i=e();n(i.jsx(r,{isPlayerOnly:!0,isFullScreen:!0}));

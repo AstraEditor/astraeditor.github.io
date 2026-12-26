@@ -1,0 +1,1 @@
+var e={"remove-backpack.js":async function({addon:e}){let t=()=>window.dispatchEvent(new Event(`resize`));e.self.addEventListener(`disabled`,t),e.self.addEventListener(`reenabled`,t),t()},"remove-backpack.css":`[class^=backpack_backpack-container]{display:none}`};export{e as resources};

@@ -1,45 +1,18 @@
-<!DOCTYPE html>
+<!doctype html>
 <html>
   <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="google" value="notranslate">
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="google" value="notranslate" />
     <title>Embedded Project - AstraEditor</title>
-    <link rel="icon" href="favicon.ico">
-    <style>
-      .splash-screen {
-        position: absolute;
-        width: 100%;
-        height: 100%;
-        top: 0;
-        left: 0;
-        background-color: #0099ff;
-        color: white;
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        justify-content: center;
-        text-align: center;
-        font-family: "Helvetica Neue", Helvetica, Arial, sans-serif;
-      }
-      .splash-screen[hidden] {
-        display: none;
-      }
-      .splash-spinner:after {
-        content: " ";
-        display: block;
-        width: 64px;
-        height: 64px;
-        border-radius: 50%;
-        border: 6px solid;
-        border-color: white transparent white transparent;
-        animation: splash-spinner 1.2s linear infinite;
-      }
-      @keyframes splash-spinner {
-        0% { transform: rotate(0deg); }
-        100% { transform: rotate(360deg); }
-      }
-    </style>
+    <link rel="icon" href="favicon.ico" />
+    <style>.splash-screen{color:#fff;text-align:center;background-color:#09f;flex-direction:column;justify-content:center;align-items:center;width:100%;height:100%;font-family:Helvetica Neue,Helvetica,Arial,sans-serif;display:flex;position:absolute;top:0;left:0}.splash-screen[hidden]{display:none}.splash-spinner:after{content:" ";border:6px solid #fff;border-color:#fff transparent;border-radius:50%;width:64px;height:64px;animation:1.2s linear infinite splash-spinner;display:block}@keyframes splash-spinner{0%{transform:rotate(0)}to{transform:rotate(360deg)}}</style>
+    <script type="module" crossorigin src="./js/embed.IPgcT3vD.js"></script>
+    <link rel="modulepreload" crossorigin href="./js/app-target.zCsbEl2J.js">
+    <link rel="modulepreload" crossorigin href="./js/checkbox.Cb0HLp8P.js">
+    <link rel="modulepreload" crossorigin href="./js/entry.BSzY2Enr.js">
+    <link rel="stylesheet" crossorigin href="./static/assets/checkbox.CKkc12zg.css">
+    <link rel="stylesheet" crossorigin href="./static/assets/entry.BppIbeu6.css">
   </head>
   <body>
     <noscript>
@@ -53,7 +26,7 @@
     </div>
 
     <script>
-      (function() {
+      (function () {
         'use strict';
 
         var splash = document.getElementById('splash-need-js');
@@ -62,9 +35,9 @@
         window.SplashEnd = () => {
           splash.hidden = true;
         };
-      }());
+      })();
     </script>
 
     <div id="app"></div>
-  <script src="js/vendors-node_modules_pnpm_css-loader_6_11_0_webpack_5_106_2_node_modules_css-loader_dist_runt-760044.js"></script><script src="js/vendors-node_modules_pnpm_microbit_microbit-universal-hex_0_2_2_tslib_2_8_1_node_modules_micr-2bd841.js"></script><script src="js/src_lib_brand_js-src_lib_themes_guiHelpers_js-src_lib_themes_themePersistance_js-src_playgrou-f11971.js"></script><script src="js/src_addons_entry_js-src_lib_app-state-hoc_jsx-src_lib_tw-state-manager-hoc_jsx-src_playground-3dd446.js"></script><script src="js/embed.js"></script></body>
+  </body>
 </html>

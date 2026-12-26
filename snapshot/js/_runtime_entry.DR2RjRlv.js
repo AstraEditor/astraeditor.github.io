@@ -1,0 +1,1 @@
+var e={"userscript.js":async function({addon:e,console:t}){let n=e.tab.traps.vm,r=()=>{if(!e.self.disabled)for(let t of[`music`,`pen`,`text2speech`,`translate`])e.settings.get(t)&&!n.extensionManager.isExtensionLoaded(t)&&n.extensionManager.loadExtensionIdSync(t)};n.editingTarget?r():n.runtime.once(`PROJECT_LOADED`,r)}};export{e as resources};
