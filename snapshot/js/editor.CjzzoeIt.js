@@ -1,0 +1,1 @@
+import{M as e,R as t,t as n}from"./app-target.BOK93nFe.js";import{t as r}from"./render-interface.KGZs75kH.js";t();var i=e();n(i.jsx(r,{}));
