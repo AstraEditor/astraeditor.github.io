@@ -1,0 +1,1 @@
+import{M as e,R as t,t as n}from"./app-target.BOK93nFe.js";import{t as r}from"./render-interface.CcDFxoW8.js";t();var i=e();n(i.jsx(r,{isPlayerOnly:!0,isFullScreen:!0}));
