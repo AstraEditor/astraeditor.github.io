@@ -38,5 +38,6 @@ purge_prefix() {
 
 purge_prefix "editors.astras.top/online" "清除 /online 目录缓存"
 purge_prefix "editors.astras.top/snapshot" "清除 /snapshot 目录缓存"
+purge_prefix "editors.astras.top/docs" "清除 /docs 目录缓存"
 
 echo "所有清除操作已完成"
