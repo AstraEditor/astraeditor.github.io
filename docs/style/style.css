@@ -12,3 +12,115 @@
     --md-accent-bg-color:                #ffffff;
     --md-accent-bg-color--light:         #c9c9c9;
 }
+
+/* ===================== 首页 ===================== */
+
+.md-typeset .ae-hero {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    min-height: calc(100vh - 8.9rem);
+    min-height: calc(100svh - var(--ae-top, 8.9rem));
+    padding: 2.5rem 0;
+    margin-bottom: 2rem;
+    border-bottom: 1px solid var(--md-default-fg-color--lightest);
+}
+
+.md-typeset .ae-hero h1 {
+    margin: 0 0 0.8rem;
+    color: var(--md-default-fg-color);
+    font-size: clamp(2rem, 4.5vw, 3rem);
+    font-weight: 700;
+    line-height: 1.15;
+    letter-spacing: -0.02em;
+}
+
+.md-typeset .ae-hero p.ae-hero__slogan {
+    margin: 0 0 0.35rem;
+    color: var(--md-default-fg-color);
+    font-size: 1.1rem;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    line-height: 1.5;
+}
+
+.md-typeset .ae-hero p {
+    max-width: 36rem;
+    margin: 0 0 1.6rem;
+    color: var(--md-default-fg-color--light);
+    font-size: 0.88rem;
+    line-height: 1.75;
+}
+
+.ae-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+}
+
+/* 特性列表 */
+.md-typeset .ae-features ul {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 2.2rem 2.5rem;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.md-typeset .ae-features li {
+    margin: 0;
+}
+
+.md-typeset .ae-features li > p {
+    margin: 0;
+    color: var(--md-default-fg-color--light);
+    font-size: 0.78rem;
+    line-height: 1.7;
+}
+
+.md-typeset .ae-features li > p:first-child {
+    margin-bottom: 0.3rem;
+    color: var(--md-default-fg-color);
+    font-size: 0.84rem;
+    font-weight: 600;
+}
+
+.md-typeset .ae-features li > p:first-child strong {
+    font-weight: inherit;
+}
+
+.md-typeset .ae-features .twemoji {
+    color: var(--md-primary-fg-color);
+}
+
+.md-typeset .ae-features .twemoji svg {
+    width: 1.2rem;
+    height: 1.2rem;
+    vertical-align: -0.25rem;
+}
+
+.md-typeset .ae-features + hr,
+.md-typeset hr {
+    margin: 2.4rem 0 1.2rem;
+}
+
+@media screen and (max-width: 76.1875em) {
+    .md-typeset .ae-hero {
+        min-height: calc(100vh - 5.6rem);
+        min-height: calc(100svh - var(--ae-top, 5.6rem));
+    }
+}
+
+@media screen and (max-width: 44.9375em) {
+    .md-typeset .ae-features ul {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 1.8rem 1.5rem;
+    }
+}
+
+@media screen and (max-width: 29.9375em) {
+    .md-typeset .ae-features ul {
+        grid-template-columns: 1fr;
+    }
+}
