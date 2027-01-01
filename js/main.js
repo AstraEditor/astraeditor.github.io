@@ -51,10 +51,10 @@
             'loadFailed': '无法加载更新日志',
             'noLogs': '暂无更新日志',
             // 页脚
-            'fromTeam': '来自 AstrasTeam',
+            'fromTeam': '来自 Yearn Studio',
             'projectNote': '本项目基于 TurboWarp 构建，但与 TurboWarp 项目组无关系。',
             'moreLinks': '更多链接',
-            'copyright': '©2026 AstrasTeam。保留所有权利。'
+            'copyright': 'Copyright © 2026 - present, Yearn Studio all right reserved.'
         },
         'en': {
             // Title bar
@@ -104,10 +104,10 @@
             'loadFailed': 'Failed to load changelog',
             'noLogs': 'No changelog available',
             // Footer
-            'fromTeam': 'From AstrasTeam',
+            'fromTeam': 'From Yearn Studio',
             'projectNote': 'This project is built on TurboWarp but is not affiliated with the TurboWarp team.',
             'moreLinks': 'More Links',
-            'copyright': '©2026 AstrasTeam. All rights reserved.'
+            'copyright': 'Copyright © 2026 - present, Yearn Studio all right reserved.'
         }
     };
 
