@@ -1,0 +1,1 @@
+var e={"sprites.css":`div[class*=sprite-selector_sprite-wrapper_] div[class*=delete-button_delete-button_]{display:none}`,"costumes.css":`[data-tabs]>:nth-child(3) div[class*=delete-button_delete-button_]{display:none}`,"sounds.css":`[data-tabs]>:nth-child(4) div[class*=delete-button_delete-button_]{display:none}`};export{e as resources};

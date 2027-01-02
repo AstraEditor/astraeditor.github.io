@@ -1,0 +1,1 @@
+var e=e=>{try{let t=JSON.parse(localStorage.getItem(`AESettings`))||{};return t[e]?t[e]:!1}catch(e){return console.error(`Failed to get setting:`,e),!1}};export{e as t};

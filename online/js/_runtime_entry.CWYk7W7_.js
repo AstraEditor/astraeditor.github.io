@@ -1,0 +1,1 @@
+import{n as e,t}from"./module.CmVc-B3h.js";var n={"userscript.js":async function({addon:n,console:r}){let i=()=>{e(!n.self.disabled,n.settings.get(`invertDrag`))};n.self.addEventListener(`disabled`,i),n.self.addEventListener(`reenabled`,i),n.settings.addEventListener(`change`,i),i(),t(n)}};export{n as resources};
