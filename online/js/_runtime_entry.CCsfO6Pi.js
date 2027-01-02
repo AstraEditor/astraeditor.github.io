@@ -1,1 +1,0 @@
-var e={"userscript.js":async function({addon:e}){e.tab.redux.dispatch({type:`tw/SET_CLOUD`,cloud:!1})}};export{e as resources};

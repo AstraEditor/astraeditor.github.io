@@ -1,1 +1,0 @@
-var e={"remove-borders.css":`[class*=stage_stage],[class*=stage_green-flag-overlay-wrapper]{border-radius:0!important}`};export{e as resources};

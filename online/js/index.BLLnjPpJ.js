@@ -1,1 +1,0 @@
-import{M as e,R as t,t as n}from"./app-target.zCsbEl2J.js";import{t as r}from"./render-interface.CLgPBdC9.js";t();var i=e();n(i.jsx(r,{isPlayerOnly:!0}));

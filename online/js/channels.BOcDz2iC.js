@@ -1,1 +1,0 @@
-var e,t;typeof BroadcastChannel<`u`&&(e=new BroadcastChannel(`addons-change`),t=new BroadcastChannel(`addons-reload`));var n={changeChannel:e,reloadChannel:t};export{n as t};

@@ -1,1 +1,0 @@
-var e={"userscript.js":async function({addon:e,msg:t,console:n}){let r=await e.tab.traps.getBlockly(),i=r.FieldNumber.prototype.showEditor_;r.FieldNumber.prototype.showEditor_=function(...t){return e.self.disabled||(this.useTouchInteraction_=!0),i.apply(this,t)}}};export{e as resources};

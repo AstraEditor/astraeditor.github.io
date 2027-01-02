@@ -1,1 +1,0 @@
-var e={"userscript.js":async function({addon:e}){e.tab.traps.vm.setCompilerOptions({enabled:!1})}};export{e as resources};
